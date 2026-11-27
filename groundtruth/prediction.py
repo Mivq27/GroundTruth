@@ -5,7 +5,16 @@ import numpy as np
 
 from .execution import MAX_ROLLOUT_SECONDS, Outcome, StrategyRunner
 from .planning import DeliveryRequest, Strategy, candidate_strategies
+from .robot import Vec3
 from .simulation import Simulation, SimulationState
+
+CONTINUATION_BUDGET_S = 2.5
+
+
+@dataclass(frozen=True)
+class Continuation:
+    protected_origins: dict[str, Vec3]
+    remaining_s: float
 
 
 @dataclass(frozen=True)
@@ -30,10 +39,18 @@ class Plan:
         return None if self.selected_index is None else self.candidates[self.selected_index]
 
 
-def evaluate(sim: Simulation, request: DeliveryRequest, strategy: Strategy) -> CandidateResult:
+def evaluate(
+    sim: Simulation, request: DeliveryRequest, strategy: Strategy,
+    continuation: Continuation | None = None, deadline: float | None = None,
+) -> CandidateResult:
     start = perf_counter()
-    runner = StrategyRunner(sim, request, strategy)
-    for _ in range(round(MAX_ROLLOUT_SECONDS / sim.timestep) + 1):
+    budget = MAX_ROLLOUT_SECONDS if continuation is None else continuation.remaining_s
+    origins = None if continuation is None else continuation.protected_origins
+    runner = StrategyRunner(sim, request, strategy, protected_origins=origins, time_budget=budget)
+    for step in range(round(budget / sim.timestep) + 1):
+        if deadline is not None and step % 32 == 0 and perf_counter() >= deadline:
+            runner.finish(sim, "prediction_timeout", "The continuation prediction time budget expired.")
+            break
         runner.tick(sim)
         if runner.result is not None:
             break
@@ -43,25 +60,36 @@ def evaluate(sim: Simulation, request: DeliveryRequest, strategy: Strategy) -> C
     return CandidateResult(strategy, runner.result, (perf_counter() - start) * 1000)
 
 
-def predict(source: SimulationState, request: DeliveryRequest) -> Plan:
+def predict(
+    source: SimulationState, request: DeliveryRequest, continuation: Continuation | None = None,
+) -> Plan:
     request.validate_task()
     start = perf_counter()
     branch = Simulation(source.config)
     branch.restore(source)
 
-    if (source.controller.jaws_closed or np.max(np.abs(source.qvel)) > .025
+    continuing = continuation is not None
+    if (source.controller.jaws_closed != continuing or np.max(np.abs(source.qvel)) > .025
             or np.max(np.abs(source.qpos[branch.robot.axis_positions] - source.controller.target)) > .003):
         return Plan(
             source, request, (), None, "workspace_busy",
-            "Stop the robot and open the jaws before capturing a new plan.",
+            "Continuation requires a settled, closed gripper." if continuing
+            else "Stop the robot and open the jaws before capturing a new plan.",
             (perf_counter() - start) * 1000,
         )
+    if continuing and branch.world_state().robot.gripping != request.target:
+        return Plan(source, request, (), None, "unsupported_continuation",
+                    "A loaded bilateral grip is required for continuation.", (perf_counter() - start) * 1000)
 
     candidates = []
-    for strategy in candidate_strategies(branch, request):
+    deadline = start + CONTINUATION_BUDGET_S if continuing else None
+    for strategy in candidate_strategies(branch, request, continuing=continuing):
         branch = Simulation(source.config)
         branch.restore(source)
-        candidates.append(evaluate(branch, request, strategy))
+        result = evaluate(branch, request, strategy, continuation, deadline)
+        candidates.append(result)
+        if result.outcome.reason_code == "prediction_timeout":
+            break
 
     valid = [(index, result.outcome) for index, result in enumerate(candidates) if result.outcome.delivered]
     if request.constraints.prefer_shorter:

@@ -1,7 +1,8 @@
 import logging
 from collections.abc import Callable
-from concurrent.futures import Future
-from dataclasses import dataclass
+from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import dataclass, replace
+from math import dist
 from queue import Empty, Full, Queue
 from threading import Event, Lock, Thread
 from time import monotonic
@@ -9,12 +10,16 @@ from typing import Literal
 
 import numpy as np
 
+from .environment import EnvironmentEdit, prepare_edit
 from .execution import Outcome, StrategyRunner
-from .prediction import Plan
+from .prediction import CONTINUATION_BUDGET_S, Continuation, Plan, predict
 from .simulation import Simulation, SimulationState
 from .world import WorkspaceConfig, WorldState
 
 log = logging.getLogger(__name__)
+MAX_REPLANS = 2
+HOLD_SETTLE_S = .12
+HOLD_LIMIT_S = .40
 
 
 class ExecutionConflict(ValueError):
@@ -22,12 +27,35 @@ class ExecutionConflict(ValueError):
 
 
 @dataclass(frozen=True)
+class Decision:
+    time_s: float
+    state: str
+    message: str
+
+
+@dataclass(frozen=True)
+class RejectedFuture:
+    strategy: str
+    reason_code: str | None
+    reason: str | None
+    predicted_contacts: tuple[tuple[str, str], ...]
+
+
+@dataclass(frozen=True)
 class ExecutionStatus:
     plan_id: str
     strategy: str
-    state: Literal["running", "completed", "stopped"]
+    state: Literal["running", "paused", "replanning", "completed", "blocked", "stopped"]
     phase: str
     outcome: Outcome | None = None
+    timeline: tuple[Decision, ...] = ()
+    replan_attempts: int = 0
+    replan_ms: float | None = None
+    rejected_futures: tuple[RejectedFuture, ...] = ()
+
+    @property
+    def active(self) -> bool:
+        return self.state in ("running", "paused", "replanning")
 
 
 class SimulationRuntime:
@@ -39,9 +67,14 @@ class SimulationRuntime:
         self._lock = Lock()
         self._halt = Event()
         self._ready = Event()
-        self._latest: tuple[WorldState, np.ndarray] | None = None
+        self._latest: tuple[WorldState, np.ndarray, WorkspaceConfig] | None = None
         self._execution: ExecutionStatus | None = None
         self._runner: StrategyRunner | None = None
+        self._expected: Outcome | None = None
+        self._pause_time: float | None = None
+        self._replan: Future[Plan] | None = None
+        self._replan_deadline = 0.0
+        self._predictor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="groundtruth-replan")
         self._revision = 0
         self.error: Exception | None = None
         self._thread = Thread(target=self._run, name="groundtruth-physics")
@@ -55,8 +88,13 @@ class SimulationRuntime:
     def close(self) -> None:
         self._halt.set()
         self._thread.join()
+        self._predictor.shutdown(cancel_futures=True)
 
     def latest(self) -> tuple[WorldState, np.ndarray]:
+        world, snapshot, _ = self.scene()
+        return world, snapshot
+
+    def scene(self) -> tuple[WorldState, np.ndarray, WorkspaceConfig]:
         with self._lock:
             if self._latest is None:
                 raise RuntimeError("Simulation has not started.")
@@ -82,10 +120,39 @@ class SimulationRuntime:
         if self._runner is not None:
             if interrupt is None:
                 raise ExecutionConflict("Stop the active execution before using manual controls.")
-            self._runner.finish(sim, "interrupted", interrupt)
-            self._publish_execution()
+            self._terminate(sim, "stopped", "interrupted", interrupt)
         operation(sim)
         self._revision += 1
+
+    def reset_workspace(self, sim: Simulation) -> None:
+        if sim.config != self._config:
+            sim.adopt_workspace(Simulation(self._config))
+        else:
+            sim.reset()
+
+    def edit_environment(self, sim: Simulation, edit: EnvironmentEdit) -> None:
+        runner = self._runner
+        if self._pause_time is not None:
+            raise ExecutionConflict("Wait for the current replan or use Emergency stop.")
+        if runner is not None and runner.request.target == "fragile_object" and edit.red_center_xy is not None:
+            raise ExecutionConflict("The red object is the active mission payload.")
+        replacement = prepare_edit(sim, edit)
+        if replacement is None:
+            return
+        sim.adopt_workspace(replacement)
+        self._revision += 1
+        if runner is not None:
+            runner.rebind(sim)
+            sim.robot.stop()
+            if runner.phase not in ("transport", "lower") or not sim.robot.jaws_closed:
+                self._terminate(sim, "blocked", "unsupported_continuation",
+                                f"Environment changed during {runner.phase}. Operator intervention is required.")
+            elif self._execution.replan_attempts >= MAX_REPLANS:
+                self._terminate(sim, "blocked", "retry_limit", "The mission used both automatic replan attempts.")
+            else:
+                self._pause_time = float(sim.data.time)
+                self._record(sim, "paused", "Environment changed. Holding the payload and braking the tool.")
+        self._publish(sim)
 
     def execute(self, sim: Simulation, plan_id: str, revision: int, plan: Plan) -> None:
         if plan.selected is None:
@@ -95,29 +162,107 @@ class SimulationRuntime:
         if self._revision != revision or not sim.matches(plan.source):
             raise ExecutionConflict("The workspace changed since planning. Run prediction again.")
         self._runner = StrategyRunner(sim, plan.request, plan.selected.strategy)
+        self._expected = plan.selected.outcome
         self._revision += 1
         with self._lock:
-            self._execution = ExecutionStatus(plan_id, self._runner.strategy.name, "running", self._runner.phase)
+            self._execution = ExecutionStatus(
+                plan_id, self._runner.strategy.name, "running", self._runner.phase,
+                timeline=(Decision(float(sim.data.time), "executing", "Execution authorized for the validated plan."),),
+            )
 
     def execution_status(self) -> ExecutionStatus | None:
         with self._lock:
             return self._execution
 
-    def _publish_execution(self) -> None:
+    def _record(self, sim: Simulation, state: str, message: str, **updates) -> None:
+        current = self._execution
+        event = Decision(float(sim.data.time), "executing" if state == "running" else state, message)
+        with self._lock:
+            self._execution = replace(current, state=state, timeline=(*current.timeline, event), **updates)
+
+    def _terminate(self, sim: Simulation, state: str, code: str, reason: str) -> None:
+        runner = self._runner
+        if runner.result is None or runner.result.delivered:
+            runner.finish(sim, code, reason)
+        self._record(sim, state, reason, phase=runner.phase, outcome=runner.result)
+        if self._replan is not None:
+            self._replan.cancel()
+        self._replan = self._pause_time = self._runner = None
+
+    def _tick_execution(self, sim: Simulation) -> None:
         runner, current = self._runner, self._execution
+        if self._pause_time is not None:
+            self._tick_pause(sim, runner, current)
+            return
+        runner.tick(sim)
         result, phase = runner.result, runner.phase
         if result is not None:
-            state = "completed" if result.delivered else "stopped"
-            self._runner = None
+            if result.delivered and dist(result.final_position, self._expected.final_position) > .02:
+                self._terminate(sim, "blocked", "prediction_deviation",
+                                "The final payload position differed from the validated prediction by more than 0.02 m.")
+            elif result.delivered:
+                self._record(sim, "completed", "Payload settled in the destination.", phase=phase, outcome=result)
+                self._runner = None
+            else:
+                self._terminate(sim, "stopped", result.reason_code, result.reason)
         elif phase != current.phase:
-            state = "running"
-        else:
+            with self._lock:
+                self._execution = replace(current, phase=phase)
+
+    def _tick_pause(self, sim: Simulation, runner: StrategyRunner, current: ExecutionStatus) -> None:
+        runner.observe_hold(sim)
+        if runner.result is not None:
+            self._terminate(sim, "blocked", runner.result.reason_code, runner.result.reason)
             return
+        if self._replan is None:
+            elapsed = float(sim.data.time) - self._pause_time
+            if elapsed < HOLD_SETTLE_S:
+                return
+            tracking_error = dist(sim.data.qpos[sim.robot.axis_positions], sim.robot.target)
+            if np.max(np.abs(sim.data.qvel)) > .008 or tracking_error > .001 or runner.no_grip_time > 0:
+                if elapsed > HOLD_LIMIT_S:
+                    self._terminate(sim, "blocked", "unsettled_hold", "Could not establish a settled bilateral hold.")
+                return
+            origins = {name: position for name, position, _ in runner.protected.values()}
+            duration = float(sim.data.time) - runner.started
+            context = Continuation(origins, max(0, runner.time_budget - duration))
+            self._replan_deadline = monotonic() + CONTINUATION_BUDGET_S + .5
+            self._replan = self._predictor.submit(predict, sim.capture(), runner.request, context)
+            self._record(sim, "replanning", "Simulating complete held-payload routes with the unchanged contract.",
+                         replan_attempts=current.replan_attempts + 1, replan_ms=None, rejected_futures=())
+            return
+        if monotonic() > self._replan_deadline:
+            self._terminate(sim, "blocked", "prediction_timeout", "Continuation prediction exceeded its time budget.")
+            return
+        if not self._replan.done():
+            return
+        try:
+            plan = self._replan.result()
+        except Exception:
+            log.exception("Continuation prediction failed")
+            self._terminate(sim, "blocked", "prediction_error", "Continuation prediction failed.")
+            return
+        rejected = tuple(
+            RejectedFuture(c.strategy.name, c.outcome.reason_code, c.outcome.reason, c.outcome.unintended_contacts)
+            for c in plan.candidates if not c.outcome.delivered
+        )
         with self._lock:
-            self._execution = ExecutionStatus(current.plan_id, current.strategy, state, phase, result)
+            self._execution = replace(current, replan_ms=plan.prediction_ms, rejected_futures=rejected)
+        if plan.selected is None:
+            self._terminate(sim, "blocked", plan.status, plan.explanation or "No validated continuation.")
+        elif not sim.matches(plan.source):
+            self._terminate(sim, "blocked", "hold_changed", "The held state changed during the predictive lookahead.")
+        elif plan.selected.outcome.duration_s > runner.time_budget - (float(sim.data.time) - runner.started):
+            self._terminate(sim, "blocked", "rollout_limit", "The validated continuation exceeds the remaining mission time.")
+        else:
+            self._expected = plan.selected.outcome
+            runner.resume(plan.selected.strategy)
+            self._replan = self._pause_time = None
+            self._record(sim, "running", f"Validated continuation selected: {runner.strategy.name}.",
+                         strategy=runner.strategy.name, phase=runner.phase)
 
     def _publish(self, sim: Simulation) -> None:
-        packet = sim.world_state(), sim.snapshot()
+        packet = sim.world_state(), sim.snapshot(), sim.config
         with self._lock:
             self._latest = packet
 
@@ -145,8 +290,7 @@ class SimulationRuntime:
                             future.set_result(result)
 
                 if self._runner is not None:
-                    self._runner.tick(sim)
-                    self._publish_execution()
+                    self._tick_execution(sim)
                 sim.step()
                 now = monotonic()
                 if now >= next_publish:

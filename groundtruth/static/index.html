@@ -14,6 +14,8 @@
       <span>Link <strong id="connection">Connecting</strong></span>
       <span>Physics <strong id="physics">Waiting</strong></span>
       <span>Video <strong id="video-status">Waiting</strong></span>
+      <span>Mission <strong id="mission-state">Idle</strong></span>
+      <button id="emergency-stop" class="stop" type="button" disabled>Emergency stop</button>
     </div>
   </header>
   <main>
@@ -29,12 +31,42 @@
         <span class="blue">Blue box</span><span class="green">Destination</span>
         <span class="red">Fragile object</span><span class="amber">Wall</span>
       </div>
+      <section class="controls decision-panel" aria-labelledby="decisions-title">
+        <h2 id="decisions-title">Mission timeline</h2>
+        <p id="replan-summary" class="summary" role="status"></p>
+        <ol id="decisions"></ol>
+      </section>
     </section>
     <aside>
       <section class="panel controls" aria-labelledby="predict-title">
-        <h2 id="predict-title">Predictive delivery</h2>
-        <form id="predict">
-          <fieldset id="prediction-controls" disabled>
+        <h2 id="predict-title">Natural-language mission</h2>
+        <p id="language-status" class="summary" role="status">Checking local Ollama…</p>
+        <form id="mission-form">
+          <fieldset id="mission-controls" disabled>
+            <label for="mission-instruction" id="instruction-label">Mission instruction</label>
+            <textarea id="mission-instruction" rows="4" maxlength="1000" required
+              placeholder="Move the blue box into the green area."></textarea>
+            <button class="primary" id="interpret-button" type="submit">Interpret instruction</button>
+            <button id="new-mission" type="button" hidden>Start a new mission</button>
+          </fieldset>
+        </form>
+        <details class="mission-examples">
+          <summary>Example instructions</summary>
+          <p>Move the blue box into the green area.</p>
+          <p>Move the blue box into the green area without lifting it above 17 centimeters.</p>
+          <p>Never touch the red object.</p>
+          <p>Remove the height restriction.</p>
+        </details>
+        <p id="interpretation-status" class="summary" role="status"></p>
+        <section id="contract-panel" hidden aria-labelledby="contract-title">
+          <h3 id="contract-title">Physical contract</h3>
+          <dl id="mission-contract"></dl>
+          <button class="primary" id="predict-mission" type="button" disabled>Predict mission</button>
+        </section>
+        <details class="structured-prediction">
+          <summary>Structured prediction</summary>
+          <form id="predict">
+            <fieldset id="prediction-controls" disabled>
             <div class="actions">
               <label>Payload <select name="target"><option value="blue_box">Blue box</option></select></label>
               <label>Destination <select name="destination"><option value="destination">Green zone</option></select></label>
@@ -43,12 +75,43 @@
               <input name="max-height" type="number" min="0" step="any" placeholder="Optional">
             </label>
             <button class="primary" type="submit">Run prediction</button>
-            <button id="execute-plan" type="button" disabled>Execute selected strategy</button>
-          </fieldset>
-        </form>
+            </fieldset>
+          </form>
+        </details>
         <p id="prediction-summary" class="summary" role="status"></p>
         <ol id="candidates" aria-label="Candidate results"></ol>
+        <button id="execute-plan" type="button" disabled>Execute selected strategy</button>
         <p id="execution-status" class="summary" role="status"></p>
+      </section>
+      <section class="panel controls" aria-labelledby="environment-title">
+        <h2 id="environment-title">Environment</h2>
+        <form id="wall-form">
+          <fieldset id="wall-controls" disabled>
+            <legend>Wall placement in meters</legend>
+            <label class="checkbox"><input name="enabled" type="checkbox"> Wall enabled</label>
+            <div class="actions">
+              <label>Center X <input name="x" type="number" step="any" required></label>
+              <label>Center Y <input name="y" type="number" step="any" required></label>
+            </div>
+            <div class="coordinates">
+              <label>Length X <input name="length" type="number" min="0.015" step="any" required></label>
+              <label>Width Y <input name="width" type="number" min="0.015" step="any" required></label>
+              <label>Height <input name="height" type="number" min="0.015" max="0.65" step="any" required></label>
+            </div>
+            <button class="primary" type="submit">Apply wall placement</button>
+          </fieldset>
+        </form>
+        <form id="red-form">
+          <fieldset id="red-controls" disabled>
+            <legend>Red object placement in meters</legend>
+            <div class="actions">
+              <label>Center X <input name="x" type="number" step="any" required></label>
+              <label>Center Y <input name="y" type="number" step="any" required></label>
+            </div>
+            <button type="submit">Place red object</button>
+          </fieldset>
+        </form>
+        <p id="environment-status" class="summary" role="status"></p>
       </section>
       <section class="panel controls" aria-labelledby="control-title">
         <h2 id="control-title">Manual control</h2>

@@ -30,7 +30,11 @@ class Outcome:
 class StrategyRunner:
     """The same bounded command sequence and monitors drive both kinds of simulation."""
 
-    def __init__(self, sim: Simulation, request: DeliveryRequest, strategy: Strategy):
+    def __init__(
+        self, sim: Simulation, request: DeliveryRequest, strategy: Strategy, *,
+        protected_origins: dict[str, Vec3] | None = None, time_budget: float = MAX_ROLLOUT_SECONDS,
+    ):
+        self.request = request
         self.strategy = strategy
         self.constraints = request.constraints
         self.data = sim.data
@@ -42,11 +46,11 @@ class StrategyRunner:
         self.goal = self.model.site(request.destination)
         self.avoid = {
             self.model.geom(name).id for name in self.constraints.avoid_contact
-            if name != "wall" or sim.config.wall_enabled
         }
+        origins = protected_origins or {}
         self.protected = {
             self.model.geom(name).id: (
-                name, self.data.geom_xpos[self.model.geom(name).id].copy(),
+                name, origins.get(name, vec3(self.data.geom_xpos[self.model.geom(name).id])),
                 self.constraints.protected_displacement_m.get(name, .01),
             )
             for name in MOVABLE_OBJECTS if name != request.target
@@ -56,6 +60,7 @@ class StrategyRunner:
         self.axis_velocities = [int(self.model.joint(name).dofadr[0]) for name in ("x", "y", "z")]
         self.previous_position = vec3(self.data.qpos[self.axes])
         self.started = float(self.data.time)
+        self.time_budget = time_budget
         self.stage_index = -1
         self.stage_started = self.started
         self.deadline = self.started
@@ -64,7 +69,7 @@ class StrategyRunner:
         self.peak_force = self.peak_unintended_force = self.peak_tilt = self.peak_height = 0.0
         self.distance = 0.0
         self.no_grip_time = 0.0
-        self.lifted = False
+        self.lifted = protected_origins is not None
         self.result: Outcome | None = None
 
     @property
@@ -81,6 +86,37 @@ class StrategyRunner:
             float(self.data.time) - self.started, self.distance,
         )
 
+    def rebind(self, sim: Simulation) -> None:
+        # Scene edits preserve model indices. Refresh the views into the new model.
+        self.model, self.data = sim.model, sim.data
+        self.goal = self.model.site(self.request.destination)
+
+    def resume(self, strategy: Strategy) -> None:
+        self.strategy = strategy
+        self.stage_index = -1
+
+    def observe_hold(self, sim: Simulation) -> None:
+        """Keep the original monitors active while the servo holds its position."""
+        self._monitor(sim, require_grip=True)
+
+    def _monitor(self, sim: Simulation, *, require_grip: bool) -> tuple[bool, bool] | None:
+        if float(self.data.time) - self.started >= self.time_budget:
+            self.finish(sim, "rollout_limit", "The strategy exceeded the physics time limit.")
+            return None
+        position = vec3(self.data.qpos[self.axes])
+        self.distance += dist(position, self.previous_position)
+        self.previous_position = position
+        violation, gripped, supported = self._observe(sim, position)
+        if violation:
+            self.finish(sim, *violation)
+            return None
+        if require_grip:
+            self.no_grip_time = 0.0 if gripped else self.no_grip_time + sim.timestep
+            if self.no_grip_time > .05:
+                self.finish(sim, "payload_lost", f"Bilateral grip was lost during {self.phase}.")
+                return None
+        return gripped, supported
+
     def tick(self, sim: Simulation) -> None:
         if self.result is not None:
             return
@@ -88,26 +124,12 @@ class StrategyRunner:
             self._next_stage(sim)
             return
 
-        now = float(self.data.time)
-        if now - self.started >= MAX_ROLLOUT_SECONDS:
-            self.finish(sim, "rollout_limit", "The strategy exceeded the physics time limit.")
-            return
-        position = vec3(self.data.qpos[self.axes])
-        self.distance += dist(position, self.previous_position)
-        self.previous_position = position
-
-        violation, gripped, supported = self._observe(sim, position)
-        if violation:
-            self.finish(sim, *violation)
-            return
-
         phase = self.phase
-        if phase in ("lift", "transport", "lower"):
-            self.no_grip_time = 0.0 if gripped else self.no_grip_time + sim.timestep
-            if self.no_grip_time > .05:
-                self.finish(sim, "payload_lost", f"Bilateral grip was lost during {phase}.")
-                return
-
+        observed = self._monitor(sim, require_grip=phase in ("lift", "transport", "lower"))
+        if observed is None:
+            return
+        gripped, supported = observed
+        now = float(self.data.time)
         elapsed = now - self.stage_started
         if phase == "grasp":
             if elapsed >= .25:
@@ -125,7 +147,7 @@ class StrategyRunner:
             goal = self.strategy.stages[self.stage_index].position
             setpoint = self.data.ctrl[sim.robot.axis_controls]
             velocity = self.data.qvel[self.axis_velocities]
-            if dist(position, goal) < .002 and dist(setpoint, goal) < 1e-8 and np.max(np.abs(velocity)) < .025:
+            if dist(self.previous_position, goal) < .002 and dist(setpoint, goal) < 1e-8 and np.max(np.abs(velocity)) < .025:
                 self._next_stage(sim)
             elif now > self.deadline:
                 self.finish(sim, "motion_timeout", f"The robot did not reach its {phase} waypoint.")

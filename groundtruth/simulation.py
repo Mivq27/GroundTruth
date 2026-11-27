@@ -54,7 +54,10 @@ def load_model(config: WorkspaceConfig) -> mujoco.MjModel:
         wall.set("pos", f"{x} {y} {height / 2}")
         wall.set("size", f"{length / 2} {width / 2} {height / 2}")
     else:
-        world.remove(wall)
+        # Keep geom IDs and integration-state layout stable across scene edits.
+        wall.set("contype", "0")
+        wall.set("conaffinity", "0")
+        wall.set("rgba", "0 0 0 0")
     return mujoco.MjModel.from_xml_string(ElementTree.tostring(scene.getroot(), encoding="unicode"))
 
 
@@ -77,6 +80,15 @@ class Simulation:
         mujoco.mj_resetDataKeyframe(self.model, self.data, self._home)
         mujoco.mj_forward(self.model, self.data)
         self.robot.reset()
+
+    def adopt_workspace(self, replacement: "Simulation") -> None:
+        """Commit a validated workspace replacement on the owning thread."""
+        self.config = replacement.config
+        self.model, self.data, self.robot = replacement.model, replacement.data, replacement.robot
+        self.timestep = replacement.timestep
+        self._home = replacement._home
+        self._snapshot_size = replacement._snapshot_size
+        self._wall_enabled = replacement._wall_enabled
 
     def step(self, count: int = 1) -> None:
         for _ in range(count):

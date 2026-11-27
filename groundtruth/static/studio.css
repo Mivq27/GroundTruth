@@ -53,11 +53,16 @@ legend, label, dt { color: #a2b2c8; font-size: 13px; }
 .coordinates, .actions { display: grid; gap: 8px; margin-top: 8px; }
 .coordinates { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 .actions { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-input, button, select {
+input, button, select, textarea {
   width: 100%; border-radius: 5px; padding: 8px;
   border: 1px solid #3b5069; background: #19283a; color: inherit; font: inherit;
 }
 input, select { margin-top: 4px; }
+textarea { margin-top: 5px; min-height: 80px; resize: vertical; }
+.mission-examples, .structured-prediction { margin-top: 12px; color: #a2b2c8; font-size: 13px; }
+.mission-examples p { margin: 8px 0; }
+#contract-title { font-size: 14px; margin: 14px 0 4px; }
+#new-mission { margin-top: 8px; }
 button { cursor: pointer; font-size: 14px; }
 button:hover:enabled { filter: brightness(1.22); }
 button:disabled { opacity: .5; cursor: default; }
@@ -71,6 +76,14 @@ button:disabled { opacity: .5; cursor: default; }
 #candidates small { display: block; color: #a2b2c8; margin-top: 3px; }
 #candidates .selected { color: #88deb0; }
 .stop { background: #492539; border-color: #785066; }
+#emergency-stop { width: auto; }
+.statuses { align-items: center; }
+.decision-panel { border-top: 1px solid #26354a; }
+#decisions { margin: 8px 0 0; padding-left: 20px; color: #c3d7ed; font-size: 13px; }
+#decisions li + li { margin-top: 6px; }
+.checkbox { display: flex; gap: 6px; align-items: center; margin-top: 6px; }
+.checkbox input { width: auto; margin: 0; }
+#red-form button { margin-top: 8px; }
 #notice { color: #ffc1aa; margin: 10px 0 0; font-size: 13px; }
 #notice:empty { display: none; }
 dl { display: grid; grid-template-columns: auto 1fr; gap: 8px; margin-bottom: 0; }

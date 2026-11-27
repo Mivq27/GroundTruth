@@ -12,9 +12,45 @@ From the repository root in PowerShell, using the existing virtual environment:
 
 Open http://127.0.0.1:8000. Run one Uvicorn worker so every browser shares the same workspace. The MJPEG stream targets 1280 × 720 at 30 FPS and uses the local MuJoCo OpenGL renderer. An unavailable renderer is reported separately from the physics connection.
 
+## Natural-language missions
+
+Start the local Ollama service and make sure `qwen3:1.7b` is installed. GroundTruth connects to `127.0.0.1:11434`. If needed, install the model from a terminal where the Ollama CLI is available with `ollama pull qwen3:1.7b`. To use the larger installed model, set `$env:GROUNDTRUTH_OLLAMA_MODEL = 'qwen3:4b'` before launching Uvicorn.
+
+1. Enter **Move the blue box into the green area.** and click **Interpret instruction**.
+2. Review the physical contract and click **Predict mission**. Each route shows its prediction time and, if rejected, the reason.
+3. Click **Execute selected strategy** to authorize movement. Use **Stop** or **Reset** to interrupt it.
+4. Enter **Actually, don't lift it above 17 centimeters.** to revise the same mission. The prior objective and other rules carry over. Predict again before executing.
+
+The contract verifier accepts supported English clause forms and grounds references against the live workspace inventory. It validates all instruction text before committing a revision. Distances accept numeric meters, centimeters and millimeters. Tilt accepts degrees. Example rules include **Never touch the red object**, **Limit displacement of the red object to 5 mm**, **Maximum payload tilt is 12 degrees**, **Choose the shortest valid path**, and **Remove the height restriction**.
+
+The two language-selectable policies are stop and notify when no valid route is found, and require a fresh prediction when the workspace changes before execution. Both are on by default. During an authorized delivery, eligible scene edits trigger the bounded adaptation described below. Instructions that request other triggers, timed actions, unsupported physical metrics, or unknown objects produce validation errors. Structured prediction and manual controls are available independently of Ollama.
+
+## Demonstrate adaptation
+
+1. Disable the wall in **Environment** and apply the placement.
+2. Interpret **Move the blue box into the green area without lifting it above 17 centimeters. Never touch the red object.** Predict the mission and authorize the direct strategy.
+3. Once the blue box starts traveling horizontally from left to right, enable the wall at center `(0, 0)` with dimensions `(0.074, 0.38, 0.22)` m and apply. The robot brakes while holding the payload, evaluates complete continuations, and takes the +Y detour if validated.
+4. For the blocked case, reset and repeat with width **0.92 m**. The supported lateral lanes fall outside robot travel, the height cap rejects the overhead routes, and the robot holds position with the payload.
+5. **Emergency stop** cancels any pending or active continuation and keeps the current jaw command. **Reset** restores the startup geometry and object positions.
+
+`PATCH /api/environment` accepts `wall: { enabled, center_xy, dimensions }` and/or `red_center_xy: [x,y]`. Distances are in meters. An owner-thread edit validates the tabletop footprint and a clearance margin against collision geometry before committing. An explicit red-object placement sets the free body's new tabletop pose. The replanner preserves live joint and object state, actuator controls and grip.
+
+Automatic continuation supports settled, bilateral payload holds interrupted during transport or lowering. Pickup, grasp, lift, release and unstable holds require operator intervention. Each mission allows two replan attempts. Each attempt checks at most five complete continuations and budgets 2.5 seconds for prediction. While paused, live physics and monitors continue to run. Edits during a pending replan require the current attempt to finish or an emergency stop. Passive disturbances still use the safety monitors and can stop execution. The timeline reports the measured replan latency and separates predicted rejections from live contacts. Results apply to this MuJoCo scene and model.
+
+### Mission API
+
+| Endpoint | Purpose |
+| --- | --- |
+| `GET /api/language/status` | Check whether the configured model is available |
+| `POST /api/missions/interpret` | Submit `instruction`; add `mission_id` and `revision` for an edit |
+| `POST /api/missions/{mission_id}/plans` | Predict the saved contract with its current `revision` |
+| `POST /api/plans/{id}/execute` | Explicitly authorize a valid plan tied to the current contract and workspace |
+
+The mission response contains the grounded contract and measured inference time. The plan response contains separate physics prediction timings. Missions and plan history are stored in memory.
+
 ## Predict and execute a delivery
 
-With the robot stationary and the jaws open, select **Blue box** and **Green zone**, then click **Run prediction**. Review the measured results and click **Execute selected strategy** to start the monitored delivery. The default workspace supports an overhead route. A **0.17 m** payload-height ceiling makes the planner choose the +Y route around the wall.
+Under **Structured prediction**, with the robot stationary and the jaws open, select **Blue box** and **Green zone**, then click **Run prediction**. Review the measured results and click **Execute selected strategy** to start the monitored delivery. The default workspace supports an overhead route. A **0.17 m** payload-height ceiling makes the planner choose the +Y route around the wall.
 
 **Stop** interrupts autonomous execution and holds the current tool position and jaw command. **Reset** also interrupts execution and restores the whole workspace. Manual commands or meaningful state drift invalidate a saved plan. Run prediction again after changing the workspace.
 
@@ -80,4 +116,13 @@ A collision can stall the manual move while the actuator continues applying boun
 ```powershell
 .\.venv\Scripts\python.exe -m pytest -q
 .\.venv\Scripts\python.exe -m ruff check .
+node --check groundtruth/static/studio.js
+```
+
+Run the six real local model demonstrations separately with Ollama running.
+
+```powershell
+$env:GROUNDTRUTH_TEST_OLLAMA = '1'
+.\.venv\Scripts\python.exe -m pytest -q -s tests/test_ollama_integration.py
+Remove-Item Env:GROUNDTRUTH_TEST_OLLAMA
 ```

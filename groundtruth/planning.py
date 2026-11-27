@@ -48,7 +48,9 @@ class Strategy:
     stages: tuple[Stage, ...]
 
 
-def candidate_strategies(sim: Simulation, request: DeliveryRequest) -> tuple[Strategy, ...]:
+def candidate_strategies(
+    sim: Simulation, request: DeliveryRequest, *, continuing: bool = False,
+) -> tuple[Strategy, ...]:
     model, data = sim.model, sim.data
     payload = model.geom(request.target)
     source = data.geom_xpos[payload.id]
@@ -62,10 +64,14 @@ def candidate_strategies(sim: Simulation, request: DeliveryRequest) -> tuple[Str
     jaw = model.geom("left_jaw")
     # Clear both the transported box and the gripper, including servo tracking margin.
     pickup_z = max(min_z + .004, float(source[2]) + .003)
-    lower_extent = max(extent[2] + pickup_z - source[2], jaw.size[2])
-    lateral_extent = max(extent[1], palm.size[1])
-    axial_extent = max(extent[0], palm.size[0])
-    carry = float(max(surface + lower_extent + .025, pickup_z + .022))
+    offset = source - tool if continuing else np.array((0, 0, source[2] - pickup_z))
+    lower_extent = max(extent[2] - offset[2], jaw.size[2])
+    lateral_extent = max(extent[1] + abs(offset[1]), palm.size[1])
+    axial_extent = max(extent[0] + abs(offset[0]), palm.size[0])
+    lower = float(max(surface + lower_extent + .025, min_z))
+    carry = float(max(lower, tool[2] if continuing else pickup_z + .022))
+    if not continuing:
+        lower = carry
     names = [name for name in MOVABLE_OBJECTS if name != request.target]
     if sim.config.wall_enabled:
         names.append("wall")
@@ -78,7 +84,8 @@ def candidate_strategies(sim: Simulation, request: DeliveryRequest) -> tuple[Str
         obstacles.append((center - half, center + half))
 
     # Consider obstacles whose inflated footprints enter the direct XY corridor.
-    start_xy, goal_xy = source[:2], goal[:2]
+    start_xy = tool[:2] if continuing else source[:2]
+    goal_xy = goal[:2] - offset[:2]
     relevant = [
         (low, high) for low, high in obstacles
         if intersects_segment(
@@ -100,11 +107,13 @@ def candidate_strategies(sim: Simulation, request: DeliveryRequest) -> tuple[Str
             Stage("pickup", pickup),
             Stage("grasp"),
         )
-        return Strategy(name, approach + (
-            Stage("lift", (*pickup[:2], height)),
+        prefix = () if continuing else approach
+        first_stage = "transport" if continuing else "lift"
+        return Strategy(name, prefix + (
+            Stage(first_stage, (float(start_xy[0]), float(start_xy[1]), height)),
             *(Stage("transport", point) for point in route),
-            Stage("transport", (float(goal[0]), float(goal[1]), height)),
-            Stage("lower", (float(goal[0]), float(goal[1]), carry)),
+            Stage("transport", (float(goal_xy[0]), float(goal_xy[1]), height)),
+            Stage("lower", (float(goal_xy[0]), float(goal_xy[1]), lower)),
             Stage("release"),
         ))
 
@@ -119,7 +128,7 @@ def candidate_strategies(sim: Simulation, request: DeliveryRequest) -> tuple[Str
                     else min(low[1] for low, _ in relevant))
             lane = float(edge + direction * (lateral_extent + .025))
             if sim.robot.bounds[1, 0] <= lane <= sim.robot.bounds[1, 1]:
-                route = ((float(source[0]), lane, carry), (float(goal[0]), lane, carry))
+                route = ((float(start_xy[0]), lane, carry), (float(goal_xy[0]), lane, carry))
                 strategies.append(make(label, carry, route, direction * (axial_extent + .02)))
     return tuple(strategies)
 

@@ -3,7 +3,7 @@ import logging
 from collections import OrderedDict
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager, suppress
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Literal
 from uuid import uuid4
@@ -11,8 +11,11 @@ from uuid import uuid4
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, FiniteFloat
+from pydantic import BaseModel, ConfigDict, Field, FiniteFloat
 
+from .contracts import ContractError, PhysicalContract, available_references, compile_contract
+from .environment import EnvironmentEdit
+from .language import LanguageError, LanguageProvider, OllamaProvider
 from .planning import DeliveryRequest
 from .prediction import Plan, predict
 from .rendering import TARGET_FPS, VideoRenderer
@@ -31,6 +34,31 @@ class Coordinates(BaseModel):
     z: FiniteFloat
 
 
+class MissionInstruction(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    instruction: str = Field(min_length=1, max_length=1000)
+    mission_id: str | None = Field(default=None, max_length=32)
+    revision: int | None = Field(default=None, ge=1)
+
+
+class MissionRevision(BaseModel):
+    revision: int = Field(ge=1)
+
+
+@dataclass(frozen=True)
+class Mission:
+    revision: int
+    contract: PhysicalContract
+
+
+@dataclass(frozen=True)
+class SavedPlan:
+    workspace_revision: int
+    plan: Plan
+    mission_id: str | None = None
+    mission_revision: int | None = None
+
+
 class VideoFeed:
     def __init__(self):
         self.frame: bytes | None = None
@@ -38,16 +66,17 @@ class VideoFeed:
         self.clients = 0
         self.status = "idle"
 
-    async def capture(self, config: WorkspaceConfig, runtime: SimulationRuntime) -> None:
+    async def capture(self, runtime: SimulationRuntime) -> None:
         renderer = None
         loop = asyncio.get_running_loop()
         try:
             while True:
                 start = loop.time()
                 if self.clients:
+                    _, snapshot, config = runtime.scene()
                     if renderer is None:
                         renderer = VideoRenderer(config)
-                    _, snapshot = runtime.latest()
+                    renderer.set_config(config)
                     self.frame = renderer.jpeg(snapshot)
                     self.status = "streaming"
                     self.changed.set()
@@ -75,19 +104,28 @@ class VideoFeed:
                 self.status = "idle"
 
 
-def create_app(config: WorkspaceConfig = DEFAULT_WORKSPACE) -> FastAPI:
-    plans: OrderedDict[str, tuple[int, Plan]] = OrderedDict()
+def create_app(
+    config: WorkspaceConfig = DEFAULT_WORKSPACE,
+    language: LanguageProvider | None = None,
+) -> FastAPI:
+    provider = language if language is not None else OllamaProvider()
+    plans: OrderedDict[str, SavedPlan] = OrderedDict()
+    missions: OrderedDict[str, Mission] = OrderedDict()
+    mission_lock = asyncio.Lock()
     planning = False
+    interpreting = False
+    editing_id = None
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         plans.clear()
+        missions.clear()
         runtime = SimulationRuntime(config)
         runtime.start()
         video = VideoFeed()
         app.state.runtime = runtime
         app.state.video = video
-        capture = asyncio.create_task(video.capture(config, runtime))
+        capture = asyncio.create_task(video.capture(runtime))
         try:
             yield
         finally:
@@ -98,18 +136,20 @@ def create_app(config: WorkspaceConfig = DEFAULT_WORKSPACE) -> FastAPI:
             finally:
                 runtime.close()
 
-    app = FastAPI(title="GroundTruth", version="0.2.0", lifespan=lifespan)
+    app = FastAPI(title="GroundTruth", version="0.4.0", lifespan=lifespan)
     app.mount("/static", StaticFiles(directory=STATIC), name="static")
 
     def telemetry():
         runtime = app.state.runtime
-        state, _ = runtime.latest()
+        state, _, workspace = runtime.scene()
         execution = runtime.execution_status()
         return {
             "simulation": "error" if runtime.error else "running",
             "video": app.state.video.status,
             "world": asdict(state),
             "execution": asdict(execution) if execution else None,
+            "environment": asdict(workspace),
+            "planning": planning,
         }
 
     async def run_on_owner[T](operation: Callable[[Simulation], T]) -> T:
@@ -130,12 +170,19 @@ def create_app(config: WorkspaceConfig = DEFAULT_WORKSPACE) -> FastAPI:
         await run_on_owner(lambda sim: runtime.manual(sim, operation, interrupt))
         return Response(status_code=204)
 
-    def get_plan(plan_id: str) -> tuple[int, Plan]:
+    def get_plan(plan_id: str) -> SavedPlan:
         if plan_id not in plans:
             raise HTTPException(404, "Plan not found.")
         return plans[plan_id]
 
-    def plan_details(plan_id: str, plan: Plan) -> dict:
+    def get_mission(mission_id: str, revision: int) -> Mission:
+        mission = missions.get(mission_id)
+        if mission is None or mission.revision != revision:
+            raise HTTPException(409, "The mission changed or expired. Use its current contract.")
+        return mission
+
+    def plan_details(plan_id: str, saved: SavedPlan) -> dict:
+        plan = saved.plan
         return {
             "id": plan_id,
             "status": plan.status,
@@ -161,15 +208,22 @@ def create_app(config: WorkspaceConfig = DEFAULT_WORKSPACE) -> FastAPI:
 
     @app.post("/api/robot/{action}", status_code=204)
     async def robot_action(action: Literal["grasp", "release", "stop"]):
-        interrupt = "Execution stopped by the operator." if action == "stop" else None
+        interrupt = "Emergency stop canceled execution and any pending continuation." if action == "stop" else None
         return await send_command(lambda sim: getattr(sim.robot, action)(), interrupt)
 
     @app.post("/api/reset", status_code=204)
     async def reset():
-        return await send_command(lambda sim: sim.reset(), "Workspace reset by the operator.")
+        return await send_command(app.state.runtime.reset_workspace, "Workspace reset by the operator.")
 
-    @app.post("/api/plans", status_code=201)
-    async def create_plan(request: DeliveryRequest):
+    @app.patch("/api/environment", status_code=204)
+    async def edit_environment(edit: EnvironmentEdit):
+        runtime = app.state.runtime
+        await run_on_owner(lambda sim: runtime.edit_environment(sim, edit))
+        return Response(status_code=204)
+
+    async def make_plan(
+        request: DeliveryRequest, mission_id: str | None = None, mission_revision: int | None = None,
+    ):
         nonlocal planning
         try:
             request.validate_task()
@@ -183,20 +237,84 @@ def create_app(config: WorkspaceConfig = DEFAULT_WORKSPACE) -> FastAPI:
             plan = await asyncio.to_thread(predict, source, request)
         finally:
             planning = False
+        if mission_id is not None:
+            get_mission(mission_id, mission_revision)
         plan_id = uuid4().hex
-        plans[plan_id] = revision, plan
+        saved = SavedPlan(revision, plan, mission_id, mission_revision)
+        plans[plan_id] = saved
         if len(plans) > PLAN_HISTORY_SIZE:
             plans.popitem(last=False)
-        return plan_details(plan_id, plan)
+        return plan_details(plan_id, saved)
+
+    @app.get("/api/language/status")
+    async def language_status():
+        return await asyncio.to_thread(provider.availability)
+
+    @app.post("/api/missions/interpret")
+    async def interpret_mission(body: MissionInstruction):
+        nonlocal interpreting, editing_id
+        if interpreting:
+            raise HTTPException(409, "An interpretation is already running.")
+        if (body.mission_id is None) != (body.revision is None):
+            raise HTTPException(422, "An edit requires the mission ID and its current revision.")
+        previous = get_mission(body.mission_id, body.revision) if body.mission_id is not None else None
+        interpreting, editing_id = True, body.mission_id
+        runtime = app.state.runtime
+        try:
+            world, _ = runtime.latest()
+            inventory = available_references(world)
+            inference = await asyncio.to_thread(
+                provider.interpret, body.instruction, inventory, previous.contract if previous else None,
+            )
+            world, _ = runtime.latest()
+            try:
+                contract = compile_contract(
+                    body.instruction, inference.interpretation, available_references(world),
+                    previous.contract if previous else None,
+                )
+            except ContractError as error:
+                raise HTTPException(422, {
+                    "code": "invalid_contract", "message": str(error),
+                    "model": inference.model, "inference_ms": inference.inference_ms,
+                }) from error
+            async with mission_lock:
+                active = runtime.execution_status()
+                if previous is not None and active is not None and active.active:
+                    raise HTTPException(409, "Stop the active execution before editing the mission.")
+                mission_id = body.mission_id or uuid4().hex
+                revision = previous.revision + 1 if previous else 1
+                missions[mission_id] = Mission(revision, contract)
+                missions.move_to_end(mission_id)
+                if len(missions) > PLAN_HISTORY_SIZE:
+                    missions.popitem(last=False)
+        except LanguageError as error:
+            raise HTTPException(error.status, {
+                "code": error.code, "message": str(error), "model": provider.model,
+                "inference_ms": error.inference_ms,
+            }) from error
+        finally:
+            interpreting, editing_id = False, None
+        return {
+            "mission_id": mission_id, "revision": revision, "contract": contract.model_dump(),
+            "model": inference.model, "inference_ms": inference.inference_ms,
+        }
+
+    @app.post("/api/missions/{mission_id}/plans", status_code=201)
+    async def plan_mission(mission_id: str, body: MissionRevision):
+        mission = get_mission(mission_id, body.revision)
+        return await make_plan(mission.contract.delivery, mission_id, body.revision)
+
+    @app.post("/api/plans", status_code=201)
+    async def create_plan(request: DeliveryRequest):
+        return await make_plan(request)
 
     @app.get("/api/plans/{plan_id}")
     async def inspect_plan(plan_id: str):
-        _, plan = get_plan(plan_id)
-        return plan_details(plan_id, plan)
+        return plan_details(plan_id, get_plan(plan_id))
 
     @app.get("/api/plans/{plan_id}/metrics")
     async def plan_metrics(plan_id: str):
-        _, plan = get_plan(plan_id)
+        plan = get_plan(plan_id).plan
         return {
             "candidate_count": len(plan.candidates),
             "valid_count": sum(candidate.outcome.delivered for candidate in plan.candidates),
@@ -206,10 +324,15 @@ def create_app(config: WorkspaceConfig = DEFAULT_WORKSPACE) -> FastAPI:
 
     @app.post("/api/plans/{plan_id}/execute", status_code=202)
     async def execute_plan(plan_id: str):
-        revision, plan = get_plan(plan_id)
+        saved = get_plan(plan_id)
         runtime = app.state.runtime
-        await run_on_owner(lambda sim: runtime.execute(sim, plan_id, revision, plan))
-        return {"plan_id": plan_id, "strategy": plan.selected.strategy.name, "status": "accepted"}
+        async with mission_lock:
+            if saved.mission_id is not None:
+                if saved.mission_id == editing_id:
+                    raise HTTPException(409, "Wait for the mission edit, then run a fresh prediction.")
+                get_mission(saved.mission_id, saved.mission_revision)
+            await run_on_owner(lambda sim: runtime.execute(sim, plan_id, saved.workspace_revision, saved.plan))
+        return {"plan_id": plan_id, "strategy": saved.plan.selected.strategy.name, "status": "accepted"}
 
     @app.get("/api/execution")
     async def execution_status():
