@@ -1,0 +1,219 @@
+from dataclasses import dataclass
+from math import acos, degrees, dist
+
+import mujoco
+import numpy as np
+
+from .planning import GRIPPER_GEOMS, DeliveryRequest, Strategy
+from .robot import Vec3
+from .simulation import MOVABLE_OBJECTS, Simulation, vec3
+
+MAX_ROLLOUT_SECONDS = 20
+
+
+@dataclass(frozen=True)
+class Outcome:
+    delivered: bool
+    reason_code: str | None
+    reason: str | None
+    final_position: Vec3
+    unintended_contacts: tuple[tuple[str, str], ...]
+    max_contact_force_n: float
+    max_unintended_force_n: float
+    protected_displacement_m: dict[str, float]
+    max_tilt_deg: float
+    max_transport_height_m: float
+    duration_s: float
+    travel_distance_m: float
+
+
+class StrategyRunner:
+    """The same bounded command sequence and monitors drive both kinds of simulation."""
+
+    def __init__(self, sim: Simulation, request: DeliveryRequest, strategy: Strategy):
+        self.strategy = strategy
+        self.constraints = request.constraints
+        self.data = sim.data
+        self.model = sim.model
+        self.payload = self.model.geom(request.target).id
+        self.gripper = {self.model.geom(name).id for name in GRIPPER_GEOMS}
+        self.jaws = self.gripper - {self.model.geom("palm").id}
+        self.table = self.model.geom("table").id
+        self.goal = self.model.site(request.destination)
+        self.avoid = {
+            self.model.geom(name).id for name in self.constraints.avoid_contact
+            if name != "wall" or sim.config.wall_enabled
+        }
+        self.protected = {
+            self.model.geom(name).id: (
+                name, self.data.geom_xpos[self.model.geom(name).id].copy(),
+                self.constraints.protected_displacement_m.get(name, .01),
+            )
+            for name in MOVABLE_OBJECTS if name != request.target
+        }
+        self.displacements = {name: 0.0 for name, _, _ in self.protected.values()}
+        self.axes = sim.robot.axis_positions
+        self.axis_velocities = [int(self.model.joint(name).dofadr[0]) for name in ("x", "y", "z")]
+        self.previous_position = vec3(self.data.qpos[self.axes])
+        self.started = float(self.data.time)
+        self.stage_index = -1
+        self.stage_started = self.started
+        self.deadline = self.started
+        self.force = np.empty(6)
+        self.contacts: set[tuple[str, str]] = set()
+        self.peak_force = self.peak_unintended_force = self.peak_tilt = self.peak_height = 0.0
+        self.distance = 0.0
+        self.no_grip_time = 0.0
+        self.lifted = False
+        self.result: Outcome | None = None
+
+    @property
+    def phase(self) -> str:
+        return self.strategy.stages[max(0, self.stage_index)].name
+
+    def finish(self, sim: Simulation, code: str | None = None, reason: str | None = None) -> None:
+        if code is not None:
+            sim.robot.stop()
+        self.result = Outcome(
+            code is None, code, reason, vec3(self.data.geom_xpos[self.payload]),
+            tuple(sorted(self.contacts)), self.peak_force, self.peak_unintended_force,
+            self.displacements.copy(), self.peak_tilt, self.peak_height,
+            float(self.data.time) - self.started, self.distance,
+        )
+
+    def tick(self, sim: Simulation) -> None:
+        if self.result is not None:
+            return
+        if self.stage_index < 0:
+            self._next_stage(sim)
+            return
+
+        now = float(self.data.time)
+        if now - self.started >= MAX_ROLLOUT_SECONDS:
+            self.finish(sim, "rollout_limit", "The strategy exceeded the physics time limit.")
+            return
+        position = vec3(self.data.qpos[self.axes])
+        self.distance += dist(position, self.previous_position)
+        self.previous_position = position
+
+        violation, gripped, supported = self._observe(sim, position)
+        if violation:
+            self.finish(sim, *violation)
+            return
+
+        phase = self.phase
+        if phase in ("lift", "transport", "lower"):
+            self.no_grip_time = 0.0 if gripped else self.no_grip_time + sim.timestep
+            if self.no_grip_time > .05:
+                self.finish(sim, "payload_lost", f"Bilateral grip was lost during {phase}.")
+                return
+
+        elapsed = now - self.stage_started
+        if phase == "grasp":
+            if elapsed >= .25:
+                if gripped:
+                    self._next_stage(sim)
+                else:
+                    self.finish(sim, "grasp_failed", "The jaws did not establish bilateral grip.")
+        elif phase == "release":
+            if elapsed >= .55:
+                if not gripped and supported and self._in_destination():
+                    self.finish(sim)
+                else:
+                    self.finish(sim, "delivery_failed", "The released object did not settle within the destination.")
+        else:
+            goal = self.strategy.stages[self.stage_index].position
+            setpoint = self.data.ctrl[sim.robot.axis_controls]
+            velocity = self.data.qvel[self.axis_velocities]
+            if dist(position, goal) < .002 and dist(setpoint, goal) < 1e-8 and np.max(np.abs(velocity)) < .025:
+                self._next_stage(sim)
+            elif now > self.deadline:
+                self.finish(sim, "motion_timeout", f"The robot did not reach its {phase} waypoint.")
+
+    def _next_stage(self, sim: Simulation) -> None:
+        self.stage_index += 1
+        stage = self.strategy.stages[self.stage_index]
+        self.stage_started = float(self.data.time)
+        if stage.position is not None:
+            try:
+                sim.robot.move(stage.position)
+            except ValueError:
+                self.finish(sim, "workspace_limits", f"The {stage.name} waypoint is outside travel limits.")
+                return
+            self.deadline = self.stage_started + dist(self.previous_position, stage.position) / sim.robot.speed + .8
+        elif stage.name == "grasp":
+            sim.robot.grasp()
+        else:
+            sim.robot.release()
+
+    def _observe(self, sim: Simulation, position: Vec3):
+        phase = self.phase
+        jaws_in_contact = set()
+        supported = False
+        violation = None
+        for index, contact in enumerate(self.data.contact):
+            a, b = map(int, contact.geom)
+            if not (a == self.payload or b == self.payload or a in self.gripper or b in self.gripper
+                    or a in self.avoid or b in self.avoid):
+                continue
+            mujoco.mj_contactForce(self.model, self.data, index, self.force)
+            normal = float(self.force[0])
+            if normal <= .02 and contact.dist >= -.0001:
+                continue
+            magnitude = float(np.linalg.norm(self.force[:3]))
+            self.peak_force = max(self.peak_force, magnitude)
+            other = b if a == self.payload else a if b == self.payload else None
+            is_support = self.table in (a, b) and (other == self.table or a in self.avoid or b in self.avoid)
+            allowed = False
+            if other in self.jaws and phase != "approach":
+                allowed = True
+                if normal > .1:
+                    jaws_in_contact.add(other)
+            elif is_support:
+                if other == self.table:
+                    supported = normal > .02 or supported
+                    allowed = phase in ("approach", "pickup", "grasp", "release") or (phase == "lift" and not self.lifted)
+                else:
+                    allowed = a not in self.gripper and b not in self.gripper
+
+            if not allowed:
+                pair = tuple(sorted((self.model.geom(a).name, self.model.geom(b).name)))
+                self.contacts.add(pair)
+                self.peak_unintended_force = max(self.peak_unintended_force, magnitude)
+                code = "forbidden_contact" if a in self.avoid or b in self.avoid else "collision"
+                violation = (code, f"{pair[0]} contacted {pair[1]} during {phase}.")
+
+        payload_pos = self.data.geom_xpos[self.payload]
+        up = self.data.geom_xmat[self.payload][6:9]
+        self.peak_tilt = max(self.peak_tilt, degrees(acos(float(np.clip(up[2], -1, 1)))))
+        if phase in ("lift", "transport", "lower", "release"):
+            extent_z = float(np.abs(up) @ self.model.geom_size[self.payload])
+            height = float(payload_pos[2]) + extent_z
+            self.peak_height = max(self.peak_height, height)
+            if phase == "lift" and not supported:
+                self.lifted |= height - 2 * extent_z > .004
+        for geom, (name, initial, limit) in self.protected.items():
+            self.displacements[name] = max(self.displacements[name], dist(initial, self.data.geom_xpos[geom]))
+            if self.displacements[name] > limit + 1e-6:
+                violation = violation or ("protected_displacement", f"{name} exceeded its displacement limit.")
+
+        ceiling = self.constraints.max_transport_height_m
+        if ceiling is not None and self.peak_height > ceiling + 1e-6:
+            violation = violation or ("height_limit", f"The payload exceeded the {ceiling:.3f} m transport ceiling.")
+        if self.peak_tilt > self.constraints.max_tilt_deg + 1e-6:
+            violation = violation or ("tilt_limit", "The payload exceeded its tilt limit.")
+        if any(value < lo - .002 or value > hi + .002 for value, (lo, hi) in zip(position, sim.robot.bounds, strict=True)):
+            violation = violation or ("workspace_limits", "The robot exceeded its Cartesian travel limits.")
+        return violation, jaws_in_contact == self.jaws, supported
+
+    def _in_destination(self) -> bool:
+        position = self.data.geom_xpos[self.payload]
+        rotation = self.data.geom_xmat[self.payload].reshape(3, 3)
+        half = np.abs(rotation) @ self.model.geom_size[self.payload]
+        velocity = np.zeros(6)
+        mujoco.mj_objectVelocity(self.model, self.data, mujoco.mjtObj.mjOBJ_GEOM, self.payload, velocity, 0)
+        return (
+            np.all(np.abs(position[:2] - self.goal.pos[:2]) + half[:2] <= self.goal.size[:2])
+            and np.linalg.norm(velocity[3:]) < .025
+            and np.linalg.norm(velocity[:3]) < .15
+        )

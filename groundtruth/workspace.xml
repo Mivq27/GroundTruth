@@ -1,0 +1,97 @@
+<mujoco model="GroundTruth XYZ workspace">
+  <compiler angle="degree"/>
+  <option timestep="0.002" integrator="implicitfast" iterations="60" cone="elliptic"/>
+  <visual>
+    <global offwidth="1280" offheight="720" fovy="38"/>
+    <quality shadowsize="1024" offsamples="0"/>
+    <headlight ambient="0.24 0.24 0.24" diffuse="0.25 0.25 0.25"/>
+  </visual>
+  <asset>
+    <texture name="grid" type="2d" builtin="checker" rgb1=".16 .20 .25"
+             rgb2=".19 .24 .29" width="256" height="256"/>
+    <material name="bench" texture="grid" texrepeat="12 8" specular=".24"/>
+    <material name="metal" rgba=".53 .65 .76 1" specular=".65" shininess=".6"/>
+    <material name="frame" rgba=".11 .17 .24 1" specular=".4"/>
+    <material name="blue" rgba=".055 .34 .95 1" specular=".5"/>
+    <material name="fragile" rgba=".89 .12 .20 1" specular=".5"/>
+    <material name="barrier" rgba=".85 .51 .17 1" specular=".3"/>
+  </asset>
+  <default>
+    <geom friction=".8 .01 .002" solref=".008 1"/>
+    <default class="visual">
+      <geom contype="0" conaffinity="0" mass="0"/>
+    </default>
+    <default class="axis">
+      <joint type="slide" damping="25" armature=".15"/>
+    </default>
+    <default class="jaw">
+      <joint type="slide" damping="2" armature=".01" range="0 .036"/>
+      <geom type="box" size=".032 .009 .032" mass=".045"
+            friction="1.6 .025 .004" condim="4" material="metal"/>
+    </default>
+  </default>
+  <worldbody>
+    <camera name="studio" pos="1.38 -1.93 1.48" xyaxes=".814 .581 0 -.299 .420 .857"/>
+    <light pos="-.65 -.45 1.6" dir=".3 .25 -1" directional="true" diffuse=".8 .78 .74"/>
+    <light pos=".5 .65 1.0" dir="-.3 -.4 -1" diffuse=".35 .42 .52" castshadow="false"/>
+    <geom name="floor" type="plane" pos="0 0 -.09" size="0 0 .1" rgba=".065 .085 .115 1"/>
+    <geom name="table" type="box" pos="0 0 -.047" size=".77 .53 .047" material="bench"/>
+    <geom class="visual" type="box" pos="0 0 -.074" size=".79 .55 .012" material="metal"/>
+    <geom class="visual" type="box" pos="-.7 .46 .31" size=".022 .022 .39" material="frame"/>
+    <geom class="visual" type="box" pos=".7 .46 .31" size=".022 .022 .39" material="frame"/>
+    <geom class="visual" type="box" pos="0 .46 .70" size=".72 .025 .025" material="metal"/>
+    <site name="destination" type="box" pos=".45 0 .0015" size=".13 .13 .0015"
+          rgba=".07 .83 .31 .8" group="0"/>
+    <geom name="wall" type="box" pos="0 0 .11" size=".037 .19 .11" material="barrier"/>
+    <body name="blue_box" pos="-.45 0 .042">
+      <freejoint/>
+      <geom name="blue_box" type="box" size=".04 .04 .04" mass=".12" material="blue"/>
+      <geom class="visual" type="box" pos="0 0 .0402" size=".022 .009 .0004"
+            rgba=".66 .84 1 1"/>
+    </body>
+    <body name="fragile_object" pos=".21 -.23 .062">
+      <freejoint/>
+      <geom name="fragile_object" type="box" size=".035 .035 .06" mass=".085" material="fragile"/>
+      <geom class="visual" type="box" pos="0 0 .0603" size=".019 .019 .0005"
+            rgba="1 .72 .68 1"/>
+    </body>
+    <body name="x_carriage">
+      <joint name="x" class="axis" axis="1 0 0" range="-.62 .62"/>
+      <geom class="visual" type="box" pos="0 .46 .70" size=".053 .044 .042" material="frame"/>
+      <geom class="visual" type="box" pos="0 .035 .70" size=".023 .425 .022" material="metal"/>
+      <inertial pos="0 0 .7" mass="1.2" diaginertia=".03 .03 .03"/>
+      <body name="y_carriage">
+        <joint name="y" class="axis" axis="0 1 0" range="-.4 .4"/>
+        <geom class="visual" type="box" pos="0 0 .70" size=".046 .052 .042" material="frame"/>
+        <geom class="visual" type="box" pos="0 0 .63" size=".025 .025 .068" material="metal"/>
+        <inertial pos="0 0 .7" mass=".7" diaginertia=".008 .008 .008"/>
+        <body name="tool" gravcomp="1">
+          <joint name="z" class="axis" axis="0 0 1" range=".035 .49"/>
+          <geom class="visual" type="box" pos="0 0 .355" size=".013 .013 .264" material="metal"/>
+          <geom name="palm" type="box" pos="0 0 .074" size=".047 .079 .019"
+                mass=".25" material="frame"/>
+          <site name="tool_center" size=".003" rgba="0 0 0 0"/>
+          <body name="left_jaw" pos="0 .066 0" gravcomp="1">
+            <joint name="left_jaw" class="jaw" axis="0 -1 0"/>
+            <geom name="left_jaw" class="jaw"/>
+          </body>
+          <body name="right_jaw" pos="0 -.066 0" gravcomp="1">
+            <joint name="right_jaw" class="jaw" axis="0 1 0"/>
+            <geom name="right_jaw" class="jaw"/>
+          </body>
+        </body>
+      </body>
+    </body>
+  </worldbody>
+  <actuator>
+    <position name="x" joint="x" kp="1600" kv="60" forcerange="-140 140"/>
+    <position name="y" joint="y" kp="1600" kv="60" forcerange="-140 140"/>
+    <position name="z" joint="z" kp="1600" kv="55" forcerange="-100 100"/>
+    <position name="left_jaw" joint="left_jaw" kp="750" kv="5" forcerange="-13 13"/>
+    <position name="right_jaw" joint="right_jaw" kp="750" kv="5" forcerange="-13 13"/>
+  </actuator>
+  <keyframe>
+    <key name="home" qpos="-.45 0 .042 1 0 0 0 .21 -.23 .062 1 0 0 0 -.45 0 .34 0 0"
+         ctrl="-.45 0 .34 0 0"/>
+  </keyframe>
+</mujoco>

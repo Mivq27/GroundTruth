@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>GroundTruth Studio</title>
+  <link rel="stylesheet" href="/static/studio.css">
+  <script src="/static/studio.js" defer></script>
+</head>
+<body>
+  <header class="top">
+    <h1>GroundTruth <span>Studio</span></h1>
+    <div class="statuses">
+      <span>Link <strong id="connection">Connecting</strong></span>
+      <span>Physics <strong id="physics">Waiting</strong></span>
+      <span>Video <strong id="video-status">Waiting</strong></span>
+    </div>
+  </header>
+  <main>
+    <section class="panel viewport" aria-labelledby="workspace-title">
+      <div class="bar">
+        <h2 id="workspace-title">Physical workspace</h2>
+        <output id="time">—</output>
+      </div>
+      <div class="stream">
+        <img id="video" src="/video.mjpg" alt="Live view of the Cartesian robot workspace">
+      </div>
+      <div class="bar legend">
+        <span class="blue">Blue box</span><span class="green">Destination</span>
+        <span class="red">Fragile object</span><span class="amber">Wall</span>
+      </div>
+    </section>
+    <aside>
+      <section class="panel controls" aria-labelledby="predict-title">
+        <h2 id="predict-title">Predictive delivery</h2>
+        <form id="predict">
+          <fieldset id="prediction-controls" disabled>
+            <div class="actions">
+              <label>Payload <select name="target"><option value="blue_box">Blue box</option></select></label>
+              <label>Destination <select name="destination"><option value="destination">Green zone</option></select></label>
+            </div>
+            <label class="height-limit">Max payload height in meters
+              <input name="max-height" type="number" min="0" step="any" placeholder="Optional">
+            </label>
+            <button class="primary" type="submit">Run prediction</button>
+            <button id="execute-plan" type="button" disabled>Execute selected strategy</button>
+          </fieldset>
+        </form>
+        <p id="prediction-summary" class="summary" role="status"></p>
+        <ol id="candidates" aria-label="Candidate results"></ol>
+        <p id="execution-status" class="summary" role="status"></p>
+      </section>
+      <section class="panel controls" aria-labelledby="control-title">
+        <h2 id="control-title">Manual control</h2>
+        <form id="move">
+          <fieldset id="commands" disabled>
+            <legend>Tool target in meters</legend>
+            <div class="coordinates">
+              <label>X <input name="x" type="number" step="any" value="-0.45" min="-0.62" max="0.62" required></label>
+              <label>Y <input name="y" type="number" step="any" value="0" min="-0.4" max="0.4" required></label>
+              <label>Z <input name="z" type="number" step="any" value="0.34" min="0.035" max="0.49" required></label>
+            </div>
+            <button class="primary" type="submit">Move to target</button>
+            <div class="actions">
+              <button type="button" data-action="robot/grasp">Grasp</button>
+              <button type="button" data-action="robot/release">Release</button>
+              <button class="stop" type="button" data-action="robot/stop">Stop</button>
+              <button type="button" data-action="reset">Reset</button>
+            </div>
+          </fieldset>
+        </form>
+        <p id="notice" role="status"></p>
+      </section>
+      <section class="panel controls" aria-labelledby="state-title">
+        <h2 id="state-title">World state</h2>
+        <dl id="state"><dt>Waiting for telemetry</dt><dd>—</dd></dl>
+      </section>
+    </aside>
+  </main>
+</body>
+</html>
