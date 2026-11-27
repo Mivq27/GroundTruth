@@ -17,8 +17,15 @@ class PhysicalConstraints(BaseModel):
     avoid_contact: tuple[Literal["blue_box", "fragile_object", "wall"], ...] = ()
     max_tilt_deg: FiniteFloat = Field(default=20, ge=0, le=180)
     max_transport_height_m: FiniteFloat | None = Field(default=None, ge=0)
+    transport_height_inclusive: bool = True
     protected_displacement_m: dict[Movable, FiniteFloat] = Field(default_factory=dict)
     prefer_shorter: bool = True
+
+    def violates_transport_height(self, height: float) -> bool:
+        ceiling = self.max_transport_height_m
+        if ceiling is None:
+            return False
+        return height > ceiling if self.transport_height_inclusive else height >= ceiling
 
 
 class DeliveryRequest(BaseModel):

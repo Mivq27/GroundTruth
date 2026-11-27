@@ -129,3 +129,22 @@ def test_real_natural_language_contract_survives_adaptation():
         }
         assert execution["outcome"]["unintended_contacts"] == []
         assert execution["outcome"]["max_transport_height_m"] <= .17
+
+
+def test_real_compound_named_payload_height():
+    with TestClient(create_app()) as client:
+        response = interpret(
+            client, "Compound height", "Move the blue box into the green area. "
+            "Never touch the red object and never lift the box above 17 centimeters.",
+        )
+        assert response.status_code == 200, response.text
+        mission = response.json()
+        constraints = mission["contract"]["delivery"]["constraints"]
+        assert constraints["avoid_contact"] == ["fragile_object"]
+        assert constraints["max_transport_height_m"] == .17
+        assert constraints["transport_height_inclusive"]
+        plan = predict(client, mission)
+        chosen = plan["candidates"][plan["selected_index"]]
+        assert chosen["strategy"]["name"] == "+Y side"
+        assert chosen["outcome"]["max_transport_height_m"] <= .17
+        assert chosen["outcome"]["unintended_contacts"] == []

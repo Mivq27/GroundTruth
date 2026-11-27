@@ -6,9 +6,10 @@ import numpy as np
 from .execution import MAX_ROLLOUT_SECONDS, Outcome, StrategyRunner
 from .planning import DeliveryRequest, Strategy, candidate_strategies
 from .robot import Vec3
-from .simulation import Simulation, SimulationState
+from .simulation import Simulation, SimulationState, vec3
 
 CONTINUATION_BUDGET_S = 2.5
+TRACE_INTERVAL_STEPS = 35
 
 
 @dataclass(frozen=True)
@@ -18,10 +19,18 @@ class Continuation:
 
 
 @dataclass(frozen=True)
+class TrajectorySample:
+    time_s: float
+    tool: Vec3
+    payload: Vec3
+
+
+@dataclass(frozen=True)
 class CandidateResult:
     strategy: Strategy
     outcome: Outcome
     prediction_ms: float
+    trajectory: tuple[TrajectorySample, ...]
 
 
 @dataclass(frozen=True)
@@ -47,7 +56,18 @@ def evaluate(
     budget = MAX_ROLLOUT_SECONDS if continuation is None else continuation.remaining_s
     origins = None if continuation is None else continuation.protected_origins
     runner = StrategyRunner(sim, request, strategy, protected_origins=origins, time_budget=budget)
+    samples = []
+
+    def sample() -> None:
+        samples.append(TrajectorySample(
+            float(sim.data.time) - runner.started,
+            vec3(sim.data.qpos[sim.robot.axis_positions]),
+            vec3(sim.data.geom_xpos[runner.payload]),
+        ))
+
     for step in range(round(budget / sim.timestep) + 1):
+        if step % TRACE_INTERVAL_STEPS == 0:
+            sample()
         if deadline is not None and step % 32 == 0 and perf_counter() >= deadline:
             runner.finish(sim, "prediction_timeout", "The continuation prediction time budget expired.")
             break
@@ -57,7 +77,9 @@ def evaluate(
         sim.step()
     else:
         runner.finish(sim, "rollout_limit", "The strategy exceeded the physics rollout time limit.")
-    return CandidateResult(strategy, runner.result, (perf_counter() - start) * 1000)
+    if samples[-1].time_s < float(sim.data.time) - runner.started:
+        sample()
+    return CandidateResult(strategy, runner.result, (perf_counter() - start) * 1000, tuple(samples))
 
 
 def predict(

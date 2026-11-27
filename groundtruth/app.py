@@ -19,7 +19,7 @@ from .language import LanguageError, LanguageProvider, OllamaProvider
 from .planning import DeliveryRequest
 from .prediction import Plan, predict
 from .rendering import TARGET_FPS, VideoRenderer
-from .runtime import ExecutionConflict, SimulationRuntime
+from .runtime import Decision, ExecutionConflict, SimulationRuntime
 from .simulation import Simulation
 from .world import DEFAULT_WORKSPACE, WorkspaceConfig
 
@@ -49,6 +49,7 @@ class MissionRevision(BaseModel):
 class Mission:
     revision: int
     contract: PhysicalContract
+    timeline: tuple[Decision, ...]
 
 
 @dataclass(frozen=True)
@@ -57,6 +58,7 @@ class SavedPlan:
     plan: Plan
     mission_id: str | None = None
     mission_revision: int | None = None
+    timeline: tuple[Decision, ...] = ()
 
 
 class VideoFeed:
@@ -136,13 +138,14 @@ def create_app(
             finally:
                 runtime.close()
 
-    app = FastAPI(title="GroundTruth", version="0.4.0", lifespan=lifespan)
+    app = FastAPI(title="GroundTruth", version="0.5.0", lifespan=lifespan)
     app.mount("/static", StaticFiles(directory=STATIC), name="static")
 
     def telemetry():
         runtime = app.state.runtime
         state, _, workspace = runtime.scene()
         execution = runtime.execution_status()
+        metrics = runtime.execution_metrics()
         return {
             "simulation": "error" if runtime.error else "running",
             "video": app.state.video.status,
@@ -150,6 +153,8 @@ def create_app(
             "execution": asdict(execution) if execution else None,
             "environment": asdict(workspace),
             "planning": planning,
+            "workspace_revision": runtime.workspace_revision,
+            "live_metrics": asdict(metrics) if metrics else None,
         }
 
     async def run_on_owner[T](operation: Callable[[Simulation], T]) -> T:
@@ -191,6 +196,9 @@ def create_app(
             "selected_index": plan.selected_index,
             "candidate_count": len(plan.candidates),
             "prediction_ms": plan.prediction_ms,
+            "workspace_revision": saved.workspace_revision,
+            "environment": asdict(plan.source.config),
+            "timeline": [asdict(event) for event in saved.timeline],
             "candidates": [asdict(candidate) for candidate in plan.candidates],
         }
 
@@ -237,10 +245,19 @@ def create_app(
             plan = await asyncio.to_thread(predict, source, request)
         finally:
             planning = False
+        events = ()
         if mission_id is not None:
-            get_mission(mission_id, mission_revision)
+            events = get_mission(mission_id, mission_revision).timeline
+        rejected = sum(not candidate.outcome.delivered for candidate in plan.candidates)
+        events += (Decision(None, "planning", f"Evaluated {len(plan.candidates)} futures in {plan.prediction_ms:.0f} ms."),)
+        if rejected:
+            events += (Decision(None, "rejected", f"Rejected {rejected} futures on physical constraints or feasibility."),)
+        if plan.selected is not None:
+            events += (Decision(None, "selected", f"Selected {plan.selected.strategy.name}. Awaiting execution authorization."),)
+        else:
+            events += (Decision(None, "blocked", plan.explanation or "Prediction returned no valid strategy."),)
         plan_id = uuid4().hex
-        saved = SavedPlan(revision, plan, mission_id, mission_revision)
+        saved = SavedPlan(revision, plan, mission_id, mission_revision, events)
         plans[plan_id] = saved
         if len(plans) > PLAN_HISTORY_SIZE:
             plans.popitem(last=False)
@@ -266,6 +283,7 @@ def create_app(
             inference = await asyncio.to_thread(
                 provider.interpret, body.instruction, inventory, previous.contract if previous else None,
             )
+            interpreted = Decision(None, "interpreted", f"Instruction interpreted by {inference.model}.")
             world, _ = runtime.latest()
             try:
                 contract = compile_contract(
@@ -283,7 +301,8 @@ def create_app(
                     raise HTTPException(409, "Stop the active execution before editing the mission.")
                 mission_id = body.mission_id or uuid4().hex
                 revision = previous.revision + 1 if previous else 1
-                missions[mission_id] = Mission(revision, contract)
+                timeline = (interpreted, Decision(None, "validated", f"Physical contract revision {revision} validated."))
+                missions[mission_id] = Mission(revision, contract, timeline)
                 missions.move_to_end(mission_id)
                 if len(missions) > PLAN_HISTORY_SIZE:
                     missions.popitem(last=False)
@@ -297,6 +316,7 @@ def create_app(
         return {
             "mission_id": mission_id, "revision": revision, "contract": contract.model_dump(),
             "model": inference.model, "inference_ms": inference.inference_ms,
+            "timeline": [asdict(event) for event in timeline],
         }
 
     @app.post("/api/missions/{mission_id}/plans", status_code=201)
@@ -338,6 +358,19 @@ def create_app(
     async def execution_status():
         status = app.state.runtime.execution_status()
         return asdict(status) if status else None
+
+    @app.get("/api/execution/futures")
+    async def execution_futures():
+        continuation = app.state.runtime.continuation_plan()
+        if continuation is None:
+            raise HTTPException(404, "No continuation futures are available.")
+        plan_id, attempt, plan = continuation
+        return {
+            "plan_id": plan_id, "attempt": attempt, "selected_index": plan.selected_index,
+            "prediction_ms": plan.prediction_ms, "explanation": plan.explanation,
+            "environment": asdict(plan.source.config),
+            "candidates": [asdict(candidate) for candidate in plan.candidates],
+        }
 
     @app.get("/video.mjpg", include_in_schema=False)
     async def video_stream():

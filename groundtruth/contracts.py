@@ -1,4 +1,5 @@
 import re
+from decimal import Decimal
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -62,13 +63,25 @@ QUANTITY = NUMBER + r"\s*" + UNIT
 UPPER = r"(?:above|over|more than|beyond|greater than|past)"
 MAX = r"(?:to|at|at most|of|is|under|below|no more than|<=)"
 OBJ = r"(?P<object>[\w -]+?)"
-LIMITS = {
-    "height": (
-        rf"(?:without (?:lifting|raising) (?:it|the payload) {UPPER}|"
-        rf"(?:do not|don't|never) (?:lift|raise) (?:it|the payload) {UPPER}|"
-        rf"(?:keep|limit|cap|set) {ARTICLE}(?:max(?:imum)? )?(?:payload |transport )?height {MAX}|"
-        rf"(?:max(?:imum)? )?(?:payload |transport )?height(?: {MAX})?)\s*{QUANTITY}"
+HEIGHT_MAX = r"(?P<comparison>at most|no more than|less than|to|at|of|is|under|below|<=|<)"
+HEIGHT_COMPARISON = r"(?P<comparison>above|over|higher than|more than|beyond|greater than|past)"
+HEIGHT_PATTERNS = (
+    (
+        rf"(?:without (?:lifting|raising)|(?:do not|don't|never) (?:lift|raise)) "
+        rf"{ARTICLE}{OBJ} {HEIGHT_COMPARISON}\s*{QUANTITY}"
     ),
+    (
+        rf"(?:keep|limit|cap|set) {ARTICLE}(?:max(?:imum)? )?(?:payload |transport )?height "
+        rf"{HEIGHT_MAX}\s*{QUANTITY}"
+    ),
+    rf"keep {ARTICLE}{OBJ} (?P<comparison>at most|no more than|less than|under|below|<=|<)\s*{QUANTITY}",
+    rf"{ARTICLE}(?:max(?:imum)? )?(?:payload |transport )?height(?: {HEIGHT_MAX})?\s*{QUANTITY}",
+)
+CONTACT_PATTERN = (
+    rf"(?:(?:do not|don't|never|without) (?:touch(?:ing)?|hit(?:ting)?|contact(?:ing)?|"
+    rf"collid(?:e|ing) with)|avoid(?: contact with)?) {ARTICLE}{OBJ}"
+)
+LIMITS = {
     "tilt": (
         rf"(?:without tilting (?:it|the payload) {UPPER}|"
         rf"(?:do not|don't|never) tilt (?:it|the payload) {UPPER}|"
@@ -98,8 +111,8 @@ def normalize_quantity(value: str, unit: str, angular: bool = False) -> float:
     angle = unit in {"degree", "degrees", "deg", "°"}
     if angle != angular:
         raise ContractError("Use degrees for tilt and meters, centimeters or millimeters for distance.")
-    scale = .001 if unit.startswith("milli") or unit == "mm" else .01 if unit.startswith("centi") or unit == "cm" else 1
-    number = float(value) * scale
+    exponent = -3 if unit.startswith("milli") or unit == "mm" else -2 if unit.startswith("centi") or unit == "cm" else 0
+    number = float(Decimal(value).scaleb(exponent))
     if number < 0:
         raise ContractError("Physical limits must be nonnegative.")
     return number
@@ -116,6 +129,8 @@ def ground(ref: str, inventory: dict[str, tuple[str, ...]], allowed, prior: str 
 
 
 def quantity_match(kind: str, quote: str):
+    if kind == "height":
+        return next((match for pattern in HEIGHT_PATTERNS if (match := re.fullmatch(pattern, quote))), None)
     if kind != "displacement":
         return re.fullmatch(LIMITS[kind], quote)
     patterns = (
@@ -125,8 +140,8 @@ def quantity_match(kind: str, quote: str):
     return next((match for pattern in patterns if (match := re.fullmatch(pattern, quote))), None)
 
 
-def split_delivery_clauses(interpretation: Interpretation) -> list[Clause]:
-    """Recover a supported trailing clause grouped into a delivery quote by the model."""
+def split_compound_clauses(interpretation: Interpretation) -> list[Clause]:
+    """Separate grouped delivery and constraint clauses whose wording can be verified."""
     standalone = {clean(clause.quote).strip(" .!?;,") for clause in interpretation.clauses}
     clauses = []
     for clause in interpretation.clauses:
@@ -145,7 +160,22 @@ def split_delivery_clauses(interpretation: Interpretation) -> list[Clause]:
                 clauses.append(Clause(kind=kind, quote=suffix))
         else:
             clauses.append(clause)
-    return clauses
+    separated = []
+    for clause in clauses:
+        parts = re.split(r"\s+and\s+|;\s*", clean(clause.quote).strip(" .!?;,"))
+        kinds = [
+            "height" if quantity_match("height", part) else
+            "avoid_contact" if re.fullmatch(CONTACT_PATTERN, part) else None
+            for part in parts
+        ]
+        if clause.kind not in ISSUES and len(parts) > 1 and all(kinds):
+            separated.extend(
+                Clause(kind=kind, quote=part) for kind, part in zip(kinds, parts, strict=True)
+                if part not in standalone
+            )
+        else:
+            separated.append(clause)
+    return separated
 
 
 def compile_contract(
@@ -156,19 +186,20 @@ def compile_contract(
 ) -> PhysicalContract:
     text = clean(instruction)
     remaining = list(text)
-    changes: dict[tuple[str, str | None], str | float | None] = {}
+    changes: dict[tuple[str, str | None], str | float | bool | None] = {}
+    height_refs = []
     settings = previous.delivery.constraints.model_dump() if previous else PhysicalConstraints().model_dump()
     target = previous.delivery.target if previous else None
     destination = previous.delivery.destination if previous else None
     movable = set(inventory) & {"blue_box", "fragile_object"}
 
-    def record(field: str, value: str | float | None, object_id: str | None = None) -> None:
+    def record(field: str, value: str | float | bool | None, object_id: str | None = None) -> None:
         key = field, object_id
         if key in changes and changes[key] != value:
             raise ContractError(f"Conflicting instructions for {field.replace('_', ' ')} in the same edit.")
         changes[key] = value
 
-    for clause in split_delivery_clauses(interpretation):
+    for clause in split_compound_clauses(interpretation):
         kind, quote = clause.kind, clean(clause.quote).strip(" .!?;,")
         if not quote:
             raise ContractError("The interpreter returned an empty instruction clause.")
@@ -198,7 +229,7 @@ def compile_contract(
                 continue
         elif kind in {"avoid_contact", "allow_contact", "remove_displacement"}:
             patterns = {
-                "avoid_contact": rf"(?:(?:do not|don't|never|without) (?:touch(?:ing)?|hit(?:ting)?|contact(?:ing)?|collid(?:e|ing) with)|avoid(?: contact with)?) {ARTICLE}{OBJ}",
+                "avoid_contact": CONTACT_PATTERN,
                 "allow_contact": rf"remove the contact restriction for {ARTICLE}{OBJ}",
                 "remove_displacement": rf"(?:remove|clear) the displacement (?:limit|restriction) (?:for|on) {ARTICLE}{OBJ}",
             }
@@ -211,19 +242,26 @@ def compile_contract(
                 else:
                     record("avoid_contact", "add" if kind == "avoid_contact" else "remove", obj)
                 continue
-        elif kind in LIMITS or kind == "displacement":
+        elif kind in LIMITS or kind in {"height", "displacement"}:
             limit = quantity_match(kind, quote)
             if limit:
                 value = normalize_quantity(limit["number"], limit["unit"], angular=kind == "tilt")
                 if kind == "displacement":
                     obj = ground(limit["object"], inventory, movable)
                     record("protected_displacement_m", value, obj)
+                elif kind == "height":
+                    ref = limit.groupdict().get("object")
+                    if ref not in (None, "it", "payload", "box"):
+                        height_refs.append(ref)
+                    record("max_transport_height_m", value)
+                    record("transport_height_inclusive", limit["comparison"] not in {"under", "below", "less than", "<"})
                 else:
-                    record("max_transport_height_m" if kind == "height" else "max_tilt_deg", value)
+                    record("max_tilt_deg", value)
                 continue
         elif kind in PATTERNS and re.fullmatch(PATTERNS[kind], quote):
             if kind == "remove_height":
                 record("max_transport_height_m", None)
+                record("transport_height_inclusive", True)
             elif kind == "restore_default_tilt":
                 record("max_tilt_deg", PhysicalConstraints().max_tilt_deg)
             elif kind in {"prefer_shortest", "prefer_fastest"}:
@@ -255,6 +293,9 @@ def compile_contract(
         raise ContractError("Specify both a target object and a destination for the mission.")
     if target not in movable or destination not in inventory:
         raise ContractError("The mission objective is no longer available in the workspace.")
+    for ref in height_refs:
+        if ground(ref, inventory, movable, target) != target:
+            raise ContractError("A payload height limit must refer to the delivery target.")
     if (contacts | settings["protected_displacement_m"].keys()) - inventory.keys():
         raise ContractError("A protected object or obstacle is no longer available in the workspace.")
     settings["avoid_contact"] = tuple(sorted(contacts))

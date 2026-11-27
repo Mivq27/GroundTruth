@@ -25,6 +25,7 @@ class Outcome:
     max_transport_height_m: float
     duration_s: float
     travel_distance_m: float
+    contract_violations: tuple[str, ...] = ()
 
 
 class StrategyRunner:
@@ -66,6 +67,7 @@ class StrategyRunner:
         self.deadline = self.started
         self.force = np.empty(6)
         self.contacts: set[tuple[str, str]] = set()
+        self.contract_violations: set[str] = set()
         self.peak_force = self.peak_unintended_force = self.peak_tilt = self.peak_height = 0.0
         self.distance = 0.0
         self.no_grip_time = 0.0
@@ -83,7 +85,7 @@ class StrategyRunner:
             code is None, code, reason, vec3(self.data.geom_xpos[self.payload]),
             tuple(sorted(self.contacts)), self.peak_force, self.peak_unintended_force,
             self.displacements.copy(), self.peak_tilt, self.peak_height,
-            float(self.data.time) - self.started, self.distance,
+            float(self.data.time) - self.started, self.distance, tuple(sorted(self.contract_violations)),
         )
 
     def rebind(self, sim: Simulation) -> None:
@@ -203,6 +205,8 @@ class StrategyRunner:
                 self.contacts.add(pair)
                 self.peak_unintended_force = max(self.peak_unintended_force, magnitude)
                 code = "forbidden_contact" if a in self.avoid or b in self.avoid else "collision"
+                if code == "forbidden_contact":
+                    self.contract_violations.add(code)
                 violation = (code, f"{pair[0]} contacted {pair[1]} during {phase}.")
 
         payload_pos = self.data.geom_xpos[self.payload]
@@ -217,12 +221,16 @@ class StrategyRunner:
         for geom, (name, initial, limit) in self.protected.items():
             self.displacements[name] = max(self.displacements[name], dist(initial, self.data.geom_xpos[geom]))
             if self.displacements[name] > limit + 1e-6:
+                self.contract_violations.add("protected_displacement")
                 violation = violation or ("protected_displacement", f"{name} exceeded its displacement limit.")
 
         ceiling = self.constraints.max_transport_height_m
-        if ceiling is not None and self.peak_height > ceiling + 1e-6:
-            violation = violation or ("height_limit", f"The payload exceeded the {ceiling:.3f} m transport ceiling.")
+        if self.constraints.violates_transport_height(self.peak_height):
+            self.contract_violations.add("height_limit")
+            relation = "at or below" if self.constraints.transport_height_inclusive else "strictly below"
+            violation = violation or ("height_limit", f"The payload must remain {relation} {ceiling:g} m.")
         if self.peak_tilt > self.constraints.max_tilt_deg + 1e-6:
+            self.contract_violations.add("tilt_limit")
             violation = violation or ("tilt_limit", "The payload exceeded its tilt limit.")
         if any(value < lo - .002 or value > hi + .002 for value, (lo, hi) in zip(position, sim.robot.bounds, strict=True)):
             violation = violation or ("workspace_limits", "The robot exceeded its Cartesian travel limits.")

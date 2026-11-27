@@ -112,6 +112,52 @@ def test_edit_preserves_objective_and_other_rules(inventory):
     assert compile_contract(HEIGHT, parsed(("remove_height", HEIGHT)), inventory, initial) == edited
 
 
+@pytest.mark.parametrize(("phrase", "inclusive"), [
+    ("Never lift the box above 17 centimeters", True),
+    ("Do not lift it higher than 17 cm", True),
+    ("Keep the payload below 0.17 meters", False),
+    ("The maximum payload height is 170 mm", True),
+])
+def test_height_phrasings_preserve_boundary(inventory, phrase, inclusive):
+    contract = compile_contract(
+        f"{OBJECTIVE}. {phrase}.", parsed(("deliver", OBJECTIVE), ("height", phrase)), inventory,
+    )
+    constraints = contract.delivery.constraints
+    assert constraints.max_transport_height_m == .17
+    assert constraints.transport_height_inclusive is inclusive
+    assert not constraints.violates_transport_height(.1699999)
+    assert constraints.violates_transport_height(.17) is not inclusive
+    assert constraints.violates_transport_height(.1700001)
+
+
+def test_grouped_constraints_are_both_verified(inventory):
+    grouped = f"{RED} and never lift the box above 17 centimeters"
+    contract = compile_contract(
+        f"{OBJECTIVE}. {grouped}.", parsed(("deliver", OBJECTIVE), ("avoid_contact", grouped)), inventory,
+    )
+    assert contract.delivery.constraints.avoid_contact == ("fragile_object",)
+    assert contract.delivery.constraints.max_transport_height_m == .17
+    with pytest.raises(ContractError):
+        unsupported = f"{grouped} and wait ten seconds"
+        compile_contract(
+            f"{OBJECTIVE}. {unsupported}.", parsed(("deliver", OBJECTIVE), ("avoid_contact", unsupported)),
+            inventory,
+        )
+
+
+def test_height_limit_rejects_a_different_named_object(inventory):
+    phrase = "Never lift the red object above 17 centimeters"
+    with pytest.raises(ContractError, match="delivery target"):
+        compile_contract(
+            f"{OBJECTIVE}. {phrase}.", parsed(("deliver", OBJECTIVE), ("height", phrase)), inventory,
+        )
+    exact = "Keep the payload at 0.17 meters"
+    with pytest.raises(ContractError, match="Could not verify"):
+        compile_contract(
+            f"{OBJECTIVE}. {exact}.", parsed(("deliver", OBJECTIVE), ("height", exact)), inventory,
+        )
+
+
 class StubProvider:
     model = "qwen3:4b"
 

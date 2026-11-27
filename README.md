@@ -16,10 +16,12 @@ Open http://127.0.0.1:8000. Run one Uvicorn worker so every browser shares the s
 
 Start the local Ollama service and make sure `qwen3:1.7b` is installed. GroundTruth connects to `127.0.0.1:11434`. If needed, install the model from a terminal where the Ollama CLI is available with `ollama pull qwen3:1.7b`. To use the larger installed model, set `$env:GROUNDTRUTH_OLLAMA_MODEL = 'qwen3:4b'` before launching Uvicorn.
 
-1. Enter **Move the blue box into the green area.** and click **Interpret instruction**.
-2. Review the physical contract and click **Predict mission**. Each route shows its prediction time and, if rejected, the reason.
-3. Click **Execute selected strategy** to authorize movement. Use **Stop** or **Reset** to interrupt it.
-4. Enter **Actually, don't lift it above 17 centimeters.** to revise the same mission. The prior objective and other rules carry over. Predict again before executing.
+1. Enter **Move the blue box into the green area.** and click **Interpret & Predict**.
+2. Review the Physical Contract and Predictive Futures. Each route lists its measured prediction time, contacts, height and tilt. Open **Physical measurements** for forces, travel and protected displacement.
+3. Click **Authorize execution** to move the robot. **Emergency stop** interrupts execution or cancels a pending continuation. **Reset workspace** restores startup geometry and robot state and invalidates previous plans.
+4. Enter **Actually, don't lift it above 17 centimeters.** to revise the same mission. The prior objective and other rules carry over. The combined action predicts the new contract.
+
+Use **Trace** on any future to plot positions sampled during its MuJoCo rollout. The solid line is the payload, the dashed line is the tool, and a rejected trace ends at its failed check. The chart uses the obstacle geometry captured for that prediction. The timeline uses backend UTC timestamps. Live telemetry counts unique unintended contact pairs and violated mandatory rule types. Predicted failures stay in the futures panel.
 
 The contract verifier accepts supported English clause forms and grounds references against the live workspace inventory. It validates all instruction text before committing a revision. Distances accept numeric meters, centimeters and millimeters. Tilt accepts degrees. Example rules include **Never touch the red object**, **Limit displacement of the red object to 5 mm**, **Maximum payload tilt is 12 degrees**, **Choose the shortest valid path**, and **Remove the height restriction**.
 
@@ -27,11 +29,10 @@ The two language-selectable policies are stop and notify when no valid route is 
 
 ## Demonstrate adaptation
 
-1. Disable the wall in **Environment** and apply the placement.
-2. Interpret **Move the blue box into the green area without lifting it above 17 centimeters. Never touch the red object.** Predict the mission and authorize the direct strategy.
-3. Once the blue box starts traveling horizontally from left to right, enable the wall at center `(0, 0)` with dimensions `(0.074, 0.38, 0.22)` m and apply. The robot brakes while holding the payload, evaluates complete continuations, and takes the +Y detour if validated.
-4. For the blocked case, reset and repeat with width **0.92 m**. The supported lateral lanes fall outside robot travel, the height cap rejects the overhead routes, and the robot holds position with the payload.
-5. **Emergency stop** cancels any pending or active continuation and keeps the current jaw command. **Reset** restores the startup geometry and object positions.
+1. Select **C · Dynamic obstacle** under **Demo scenarios** and click **Load**. This restores the startup scene, removes the wall, and fills the instruction with a height cap and red-object contact restriction.
+2. Click **Interpret & Predict** and **Authorize execution** for the direct strategy.
+3. Once the blue box starts traveling horizontally, click **Introduce wall** below the live view. It enables an actual wall at center `(0, 0)` with dimensions `(0.074, 0.38, 0.22)` m. The robot holds the payload while evaluating continuations and takes the +Y detour if validated.
+4. Presets **A** and **B** cover normal delivery and a 17 cm height cap. **D · Blocked mission** starts with a 0.92 m-wide wall and a 17 cm ceiling, so prediction refuses execution. To demonstrate a blocked continuation while already holding the payload, use preset C and apply that wider wall through **Environment controls** during transport.
 
 `PATCH /api/environment` accepts `wall: { enabled, center_xy, dimensions }` and/or `red_center_xy: [x,y]`. Distances are in meters. An owner-thread edit validates the tabletop footprint and a clearance margin against collision geometry before committing. An explicit red-object placement sets the free body's new tabletop pose. The replanner preserves live joint and object state, actuator controls and grip.
 
@@ -50,7 +51,7 @@ The mission response contains the grounded contract and measured inference time.
 
 ## Predict and execute a delivery
 
-Under **Structured prediction**, with the robot stationary and the jaws open, select **Blue box** and **Green zone**, then click **Run prediction**. Review the measured results and click **Execute selected strategy** to start the monitored delivery. The default workspace supports an overhead route. A **0.17 m** payload-height ceiling makes the planner choose the +Y route around the wall.
+Open **Advanced controls** for structured prediction with the robot stationary and the jaws open. Select **Blue box** and **Green zone**, then click **Predict structured delivery**. Review the measured results and click **Authorize execution**. The default workspace supports an overhead route. A **0.17 m** payload-height ceiling makes the planner choose the +Y route around the wall.
 
 **Stop** interrupts autonomous execution and holds the current tool position and jaw command. **Reset** also interrupts execution and restores the whole workspace. Manual commands or meaningful state drift invalidate a saved plan. Run prediction again after changing the workspace.
 
@@ -65,6 +66,7 @@ The planner evaluates up to five geometric candidates, each for at most 20 simul
 | `GET /api/plans/{id}/metrics` | Read measured total and per-candidate prediction times and counts |
 | `POST /api/plans/{id}/execute` | Execute the selected candidate if the live state still matches |
 | `GET /api/execution` | Read the latest execution phase or final result, also published through telemetry |
+| `GET /api/execution/futures` | Inspect the most recent continuation candidates, sampled traces, and selected index |
 
 Example plan request body
 
@@ -82,7 +84,7 @@ Example plan request body
 }
 ```
 
-The height limit measures the top of the payload in world coordinates from lift through release. The tilt limit measures the object's up axis against vertical. Protected displacement is peak center translation from the initial state, with a default 0.01 m cap for non-target movable objects. The planner treats the jaws' grasp contacts and normal tabletop support as intentional. Other robot or payload collisions invalidate the candidate. Route ranking considers only strategies that pass every physical check.
+The height limit measures the top of the payload in world coordinates from lift through release. “Keep the payload below 17 cm” excludes 17 cm. “Never lift the box above 17 cm” and “maximum payload height is 170 mm” allow equality. The tilt limit measures the object's up axis against vertical. Protected displacement is peak center translation from the initial state, with a default 0.01 m cap for non-target movable objects. The planner treats the jaws' grasp contacts and normal tabletop support as intentional. Other robot or payload collisions invalidate the candidate. Route ranking considers only strategies that pass every physical check.
 
 ## Pick up and deliver the blue box manually
 

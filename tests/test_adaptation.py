@@ -79,6 +79,12 @@ def test_real_held_delivery_continues_after_wall_appears(client):
     assert finished["strategy"] == "+Y side"
     assert finished["replan_attempts"] == 1
     assert finished["replan_ms"] > 0
+    futures = client.get("/api/execution/futures").json()
+    assert futures["plan_id"] == plan["id"]
+    assert len(futures["candidates"]) == finished["replan_candidate_count"] == 5
+    selected = futures["candidates"][futures["selected_index"]]
+    assert selected["strategy"]["name"] == "+Y side"
+    assert selected["trajectory"][0]["payload"][2] > .05
     assert plan["request"] == mission["contract"]["delivery"]
     assert any("wall" in pair for failure in finished["rejected_futures"] for pair in failure["predicted_contacts"])
     assert any(item["reason_code"] == "height_limit" for item in finished["rejected_futures"])

@@ -1,7 +1,8 @@
 import logging
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime
 from math import dist
 from queue import Empty, Full, Queue
 from threading import Event, Lock, Thread
@@ -28,9 +29,17 @@ class ExecutionConflict(ValueError):
 
 @dataclass(frozen=True)
 class Decision:
-    time_s: float
+    time_s: float | None
     state: str
     message: str
+    timestamp: str = field(default_factory=lambda: datetime.now(UTC).isoformat())
+
+
+@dataclass(frozen=True)
+class LiveMetrics:
+    peak_payload_height_m: float
+    unintended_contacts: int
+    contract_violations: int
 
 
 @dataclass(frozen=True)
@@ -52,6 +61,7 @@ class ExecutionStatus:
     replan_attempts: int = 0
     replan_ms: float | None = None
     rejected_futures: tuple[RejectedFuture, ...] = ()
+    replan_candidate_count: int = 0
 
     @property
     def active(self) -> bool:
@@ -69,6 +79,8 @@ class SimulationRuntime:
         self._ready = Event()
         self._latest: tuple[WorldState, np.ndarray, WorkspaceConfig] | None = None
         self._execution: ExecutionStatus | None = None
+        self._execution_metrics: LiveMetrics | None = None
+        self._continuation_plan: tuple[str, int, Plan] | None = None
         self._runner: StrategyRunner | None = None
         self._expected: Outcome | None = None
         self._pause_time: float | None = None
@@ -165,6 +177,8 @@ class SimulationRuntime:
         self._expected = plan.selected.outcome
         self._revision += 1
         with self._lock:
+            self._execution_metrics = LiveMetrics(0, 0, 0)
+            self._continuation_plan = None
             self._execution = ExecutionStatus(
                 plan_id, self._runner.strategy.name, "running", self._runner.phase,
                 timeline=(Decision(float(sim.data.time), "executing", "Execution authorized for the validated plan."),),
@@ -173,6 +187,18 @@ class SimulationRuntime:
     def execution_status(self) -> ExecutionStatus | None:
         with self._lock:
             return self._execution
+
+    def execution_metrics(self) -> LiveMetrics | None:
+        with self._lock:
+            return self._execution_metrics
+
+    def continuation_plan(self) -> tuple[str, int, Plan] | None:
+        with self._lock:
+            return self._continuation_plan
+
+    @property
+    def workspace_revision(self) -> int:
+        return self._revision
 
     def _record(self, sim: Simulation, state: str, message: str, **updates) -> None:
         current = self._execution
@@ -184,6 +210,7 @@ class SimulationRuntime:
         runner = self._runner
         if runner.result is None or runner.result.delivered:
             runner.finish(sim, code, reason)
+        self._publish_metrics(runner)
         self._record(sim, state, reason, phase=runner.phase, outcome=runner.result)
         if self._replan is not None:
             self._replan.cancel()
@@ -201,6 +228,7 @@ class SimulationRuntime:
                 self._terminate(sim, "blocked", "prediction_deviation",
                                 "The final payload position differed from the validated prediction by more than 0.02 m.")
             elif result.delivered:
+                self._publish_metrics(runner)
                 self._record(sim, "completed", "Payload settled in the destination.", phase=phase, outcome=result)
                 self._runner = None
             else:
@@ -229,7 +257,8 @@ class SimulationRuntime:
             self._replan_deadline = monotonic() + CONTINUATION_BUDGET_S + .5
             self._replan = self._predictor.submit(predict, sim.capture(), runner.request, context)
             self._record(sim, "replanning", "Simulating complete held-payload routes with the unchanged contract.",
-                         replan_attempts=current.replan_attempts + 1, replan_ms=None, rejected_futures=())
+                         replan_attempts=current.replan_attempts + 1, replan_ms=None,
+                         rejected_futures=(), replan_candidate_count=0)
             return
         if monotonic() > self._replan_deadline:
             self._terminate(sim, "blocked", "prediction_timeout", "Continuation prediction exceeded its time budget.")
@@ -247,7 +276,11 @@ class SimulationRuntime:
             for c in plan.candidates if not c.outcome.delivered
         )
         with self._lock:
-            self._execution = replace(current, replan_ms=plan.prediction_ms, rejected_futures=rejected)
+            self._continuation_plan = current.plan_id, current.replan_attempts, plan
+            self._execution = replace(
+                current, replan_ms=plan.prediction_ms, rejected_futures=rejected,
+                replan_candidate_count=len(plan.candidates),
+            )
         if plan.selected is None:
             self._terminate(sim, "blocked", plan.status, plan.explanation or "No validated continuation.")
         elif not sim.matches(plan.source):
@@ -263,8 +296,15 @@ class SimulationRuntime:
 
     def _publish(self, sim: Simulation) -> None:
         packet = sim.world_state(), sim.snapshot(), sim.config
+        if self._runner is not None:
+            self._publish_metrics(self._runner)
         with self._lock:
             self._latest = packet
+
+    def _publish_metrics(self, runner: StrategyRunner) -> None:
+        metrics = LiveMetrics(runner.peak_height, len(runner.contacts), len(runner.contract_violations))
+        with self._lock:
+            self._execution_metrics = metrics
 
     def _run(self) -> None:
         try:

@@ -1,3 +1,4 @@
+from datetime import datetime
 from time import monotonic, sleep
 
 import pytest
@@ -50,6 +51,13 @@ def test_predict_and_execute_live_delivery_api():
         assert all(ms > 0 for ms in metrics["rollout_ms"])
         selected = plan["candidates"][plan["selected_index"]]
         assert selected["strategy"]["name"] == "Over obstacles"
+        assert [event["state"] for event in plan["timeline"]] == ["planning", "rejected", "selected"]
+        assert all(datetime.fromisoformat(event["timestamp"]).utcoffset() is not None for event in plan["timeline"])
+        for future in plan["candidates"]:
+            samples = future["trajectory"]
+            assert samples[0]["time_s"] == 0
+            assert samples[-1]["time_s"] == pytest.approx(future["outcome"]["duration_s"])
+            assert samples[-1]["payload"] == pytest.approx(future["outcome"]["final_position"])
         assert client.post(f"{plan_url}/execute").status_code == 202
         assert client.post("/api/robot/grasp").status_code == 409
 
@@ -65,6 +73,9 @@ def test_predict_and_execute_live_delivery_api():
         predicted = selected["outcome"]
         assert actual["final_position"] == pytest.approx(predicted["final_position"], abs=.005)
         assert actual["duration_s"] == pytest.approx(predicted["duration_s"], abs=.05)
+        live = client.get("/api/state").json()["live_metrics"]
+        assert live["unintended_contacts"] == live["contract_violations"] == 0
+        assert live["peak_payload_height_m"] == actual["max_transport_height_m"]
         assert client.post(f"{plan_url}/execute").status_code == 409
         print(
             f"\nLive API: {metrics['candidate_count']} candidates in {metrics['prediction_ms']:.1f} ms. "
