@@ -35,6 +35,7 @@ class ResolvedDestination:
     zone_half: tuple[float, float] | None = None
     tolerance: float = .018
     references: tuple[str, ...] = ()
+    zone_center: tuple[float, float] | None = None
 
 
 class DestinationError(ValueError):
@@ -49,13 +50,36 @@ def extent(sim: Simulation, name: str) -> np.ndarray:
     return np.abs(sim.data.geom_xmat[geom.id].reshape(3, 3)) @ size
 
 
-def resolve(sim: Simulation, target: str, destination: Literal["destination"] | Placement) -> tuple[ResolvedDestination, ...]:
+def resolve(
+    sim: Simulation, target: str, destination: Literal["destination"] | Placement, *, reserve_zone: bool = False,
+) -> tuple[ResolvedDestination, ...]:
     model, data = sim.model, sim.data
     table = model.geom("table")
     tabletop = float(table.pos[2] + table.size[2])
     if destination == "destination":
         zone = model.site("destination")
-        return (ResolvedDestination(tuple(zone.pos[:2]), tabletop, zone_half=tuple(zone.size[:2])),)
+        center, half = zone.pos[:2], zone.size[:2]
+        payload_half = extent(sim, target)[:2]
+        occupied = [(data.geom(name).xpos[:2], extent(sim, name)[:2]) for name in MOVABLE_OBJECTS if name != target]
+        occupied.extend((data.geom(item.id).xpos[:2], extent(sim, item.id)[:2]) for item in sim.config.obstacles)
+        if sim.config.wall_enabled:
+            occupied.append((data.geom("wall").xpos[:2], extent(sim, "wall")[:2]))
+        occupied = [(point, size) for point, size in occupied if np.all(np.abs(point - center) < half + size)]
+        if not occupied and not reserve_zone:
+            return (ResolvedDestination(tuple(center), tabletop, zone_half=tuple(half)),)
+        offset = half - payload_half - .006
+        points = [center + offset * direction for direction in ((0, 1), (0, -1), (-1, 0), (1, 0))]
+        if not reserve_zone:
+            points.append(center)
+        goals = tuple(
+            ResolvedDestination(tuple(point), tabletop, zone_half=tuple(half), zone_center=tuple(center))
+            for point in points
+            if np.all(point >= sim.robot.bounds[:2, 0]) and np.all(point <= sim.robot.bounds[:2, 1])
+            and all(np.any(np.abs(point - other) > payload_half + size + .005) for other, size in occupied)
+        )
+        if not goals:
+            raise DestinationError("The destination has no clear placement for this payload.")
+        return goals
     active = {*MOVABLE_OBJECTS, *(item.id for item in sim.config.obstacles)}
     if sim.config.wall_enabled:
         active.add("wall")

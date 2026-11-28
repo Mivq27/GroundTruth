@@ -35,6 +35,7 @@ class StrategyRunner:
     def __init__(
         self, sim: Simulation, request: DeliveryRequest, strategy: Strategy, *,
         protected_origins: dict[str, Vec3] | None = None, time_budget: float = MAX_ROLLOUT_SECONDS,
+        mission_displacement: dict[str, tuple[Vec3, float]] | None = None,
     ):
         self.request = request
         self.strategy = strategy
@@ -56,6 +57,10 @@ class StrategyRunner:
             )
             for name in MOVABLE_OBJECTS if name != request.target
         }
+        self.mission_protected = tuple(
+            (self.model.geom(name).id, (name, origin, limit))
+            for name, (origin, limit) in (mission_displacement or {}).items()
+        )
         self.displacements = {name: 0.0 for name, _, _ in self.protected.values()}
         self.axes = sim.robot.axis_positions
         self.axis_velocities = [int(self.model.joint(name).dofadr[0]) for name in ("x", "y", "z")]
@@ -253,9 +258,10 @@ class StrategyRunner:
             self.peak_height = max(self.peak_height, height)
             if phase == "lift" and not supported:
                 self.lifted |= height - 2 * extent_z > .004
-        for geom, (name, initial, limit) in self.protected.items():
-            self.displacements[name] = max(self.displacements[name], dist(initial, self.data.geom_xpos[geom]))
-            if self.displacements[name] > limit + 1e-6:
+        for geom, (name, initial, limit) in (*self.protected.items(), *self.mission_protected):
+            displacement = dist(initial, self.data.geom_xpos[geom])
+            self.displacements[name] = max(self.displacements[name], displacement)
+            if displacement > limit + 1e-6:
                 self.contract_violations.add("protected_displacement")
                 violation = violation or ("protected_displacement", f"{name} exceeded its displacement limit.")
 
@@ -279,7 +285,8 @@ class StrategyRunner:
         half = np.abs(rotation) @ self.model.geom_size[self.payload]
         velocity = np.zeros(6)
         mujoco.mj_objectVelocity(self.model, self.data, mujoco.mjtObj.mjOBJ_GEOM, self.payload, velocity, 0)
-        delta = np.abs(position[:2] - self.goal.center_xy)
+        center = self.goal.zone_center or self.goal.center_xy
+        delta = np.abs(position[:2] - center)
         inside = bool(np.all(delta + half[:2] <= self.goal.zone_half)) if self.goal.zone_half else (
             np.linalg.norm(delta) <= self.goal.tolerance
         )

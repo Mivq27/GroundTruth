@@ -45,6 +45,8 @@ class PhysicalContract(BaseModel):
     model_config = ConfigDict(frozen=True)
     delivery: DeliveryRequest
     conditional_rules: ConditionalRules = Field(default_factory=ConditionalRules)
+    next_deliveries: tuple[DeliveryRequest, ...] = ()
+    mission_displacement_m: dict[str, float] = Field(default_factory=dict)
 
 
 ALIASES = {

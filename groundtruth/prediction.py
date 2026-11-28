@@ -54,12 +54,14 @@ class Plan:
 
 def evaluate(
     sim: Simulation, request: DeliveryRequest, strategy: Strategy,
-    continuation: Continuation | None = None, deadline: float | None = None,
+    continuation: Continuation | None = None, deadline: float | None = None, *,
+    mission_displacement: dict[str, tuple[Vec3, float]] | None = None,
 ) -> CandidateResult:
     start = perf_counter()
     budget = MAX_ROLLOUT_SECONDS if continuation is None else continuation.remaining_s
     origins = None if continuation is None else continuation.protected_origins
-    runner = StrategyRunner(sim, request, strategy, protected_origins=origins, time_budget=budget)
+    runner = StrategyRunner(sim, request, strategy, protected_origins=origins, time_budget=budget,
+                            mission_displacement=mission_displacement)
     samples = []
 
     def sample() -> None:
@@ -88,7 +90,8 @@ def evaluate(
 
 def predict(
     source: SimulationState, request: DeliveryRequest, continuation: Continuation | None = None, *,
-    fast_only: bool = False,
+    fast_only: bool = False, reserve_zone: bool = False,
+    mission_displacement: dict[str, tuple[Vec3, float]] | None = None,
 ) -> Plan:
     request.validate_task()
     start = perf_counter()
@@ -112,7 +115,10 @@ def predict(
     deadline = start + (CONTINUATION_BUDGET_S if continuing else INITIAL_BUDGET_S)
     search_start = perf_counter()
     try:
-        goals = resolve(branch, request.target, request.destination)
+        names = {"blue_box", "fragile_object", "wall", *(item.id for item in source.config.obstacles)}
+        if set(request.constraints.avoid_contact) - names:
+            raise DestinationError("A named obstacle is no longer in the scene. Review the contact restriction.")
+        goals = resolve(branch, request.target, request.destination, reserve_zone=reserve_zone)
         fast = candidate_strategies(branch, request, continuing=continuing, destination=goals[0])
     except DestinationError as error:
         return Plan(source, request, (), None, "invalid_destination", str(error), (perf_counter() - start) * 1000)
@@ -123,7 +129,8 @@ def predict(
             if perf_counter() >= deadline:
                 break
             branch.restore(source)
-            result = evaluate(branch, request, strategy, continuation, deadline)
+            result = evaluate(branch, request, strategy, continuation, deadline,
+                              mission_displacement=mission_displacement)
             candidates.append(result)
             if result.outcome.reason_code == "prediction_timeout" or (stop_on_success and result.outcome.delivered):
                 break
@@ -133,12 +140,15 @@ def predict(
     if not fast_only and not any(item.outcome.delivered for item in candidates) and perf_counter() < deadline:
         branch.restore(source)
         search_start = perf_counter()
-        alternatives = candidate_strategies(
+        generalized = candidate_strategies(
             branch, request, continuing=continuing, generalized=True, destination=goals[0],
         )
+        alternatives = ()
         for index, goal in enumerate(goals[1:], 2):
             variants = candidate_strategies(branch, request, continuing=continuing, destination=goal)
-            alternatives += tuple(replace(item, name=f"{item.name} · placement {index}") for item in variants)
+            alternatives += tuple(replace(item, name=f"{item.name} · placement {index}")
+                                  for item in (variants[:2] if request.destination == "destination" else variants))
+        alternatives = alternatives + generalized if request.destination == "destination" else generalized + alternatives
         search_ms += (perf_counter() - search_start) * 1000
         rollouts(alternatives[:8], stop_on_success=True)
 

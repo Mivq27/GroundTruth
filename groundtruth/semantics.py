@@ -146,6 +146,8 @@ def spatial_objective(quote: str, inventory, previous):
         raise ClarificationRequired("Could you state the reference object and any extra rule separately?")
     count = 2 if kind == "between" else 1
     references = mentions(tail, inventory) - {"destination"}
+    if not references and previous and re.fullmatch(r"(?:it|that box|that one)", tail):
+        references = {previous.delivery.target}
     if has(tail, r"\b(?:cylinder|cylindre|cilindro)\b"):
         references = {ref for ref in references if any(
             has(fold(name), r"\b(?:cylinder|cylindre|cilindro)\b") for name in inventory[ref]

@@ -185,24 +185,26 @@ function renderState() {
 
   const selected = initialPlan?.candidates[initialPlan.selected_index];
   const strategy = active?.strategy ?? selected?.strategy.name;
-  const delivery = mission?.contract.delivery ?? initialPlan?.request;
+  const deliveries = mission ? [mission.contract.delivery, ...(mission.contract.next_deliveries ?? [])] : [];
+  const delivery = deliveries[(actual?.step ?? 1) - 1] ?? initialPlan?.request;
+  const stepCount = actual?.step_count ?? deliveries.length;
   byId("mission-objective").hidden = !delivery;
   byId("mission-objective").textContent = delivery
-    ? `${label(delivery.target)} → ${destinationLabel(delivery.destination)}` : "";
+    ? `${stepCount > 1 ? `Step ${actual?.step ?? 1}/${stepCount} · ` : ""}${label(actual?.target ?? delivery.target)} → ${destinationLabel(actual?.destination ?? delivery.destination)}` : "";
   byId("selected-strategy").hidden = !strategy;
   byId("selected-strategy").textContent = strategy ? `Route / ${strategy}` : "";
-  let caption = "No plan selected.";
+  let caption = "";
   if (actual?.outcome?.unintended_contacts.length) {
     caption = `Live contact: ${actual.outcome.unintended_contacts[0]
       .map((id) => contactLabel(id, telemetry.environment)).join(" ↔ ")}.`;
   } else if (actual?.outcome?.reason) caption = explain(actual.outcome.reason);
-  else if (actual?.state === "completed") caption = "Payload settled in the destination.";
-  else if (actual?.state === "paused") caption = "Holding the payload while the tool settles.";
-  else if (actual?.state === "replanning") caption = "Simulating continuations against the same contract.";
+  else if (actual?.failure_reason) caption = explain(actual.failure_reason);
+  else if (actual?.state === "completed") caption = "Payload settled.";
+  else if (actual?.state === "paused") caption = "Holding payload.";
+  else if (actual?.state === "replanning") caption = actual.phase === "planning_step" ? "Predicting next step." : "Checking new routes.";
   else if (actual?.state === "running") caption = `Executing · ${actual.phase}`;
-  else if (initialPlan && !validPlan() && selected) caption = "Workspace changed. Predict the current contract again.";
-  else if (selected) caption = "Motion awaits authorization.";
-  else if (initialPlan) caption = "Execution authorization is unavailable.";
+  else if (initialPlan && !validPlan() && selected) caption = "Workspace changed. Predict again in Details.";
+  else if (initialPlan && !selected) caption = "No valid route.";
   byId("execution-caption").textContent = caption;
   setControls();
   renderMetrics();
@@ -237,11 +239,11 @@ function showContract() {
   const pane = byId("contract");
   byId("revision").textContent = mission ? `REV ${mission.revision}` : "";
   byId("new-mission").hidden = !(mission || initialPlan || activePreset);
-  byId("instruction-label").textContent = mission ? "Add or revise a rule" : "Task instruction";
-  missionInput.placeholder = mission ? "Add a restriction or revise the current objective." : "Move the blue box into the green area.";
+  byId("instruction-label").textContent = mission ? "Revise instruction" : "Instruction";
+  missionInput.placeholder = mission ? "Revise the mission…" : "Move the blue box into the green area.";
   const delivery = mission?.contract.delivery ?? initialPlan?.request;
   if (!delivery) {
-    pane.replaceChildren(make("p", "Interpret an instruction to review the objective, constraints, and preferences.", "empty"));
+    pane.replaceChildren(make("p", "No contract.", "empty"));
     return;
   }
   const controls = delivery.constraints;
@@ -267,6 +269,24 @@ function showContract() {
     make("li", "Try a new route after an obstacle is added during supported transport."));
   policies.append(policyList);
   pane.replaceChildren(title, constraints, policies);
+  if (mission?.contract.next_deliveries?.length) {
+    const queue = make("ol", null, "policy-list");
+    for (const step of [delivery, ...mission.contract.next_deliveries]) {
+      const item = make("li", `${label(step.target)} → ${destinationLabel(step.destination)}`);
+      const rules = step.constraints;
+      item.append(facts([
+        ["Height", rules.max_transport_height_m == null ? "No added limit"
+          : `${rules.transport_height_inclusive ? "≤" : "<"} ${+(rules.max_transport_height_m * 100).toFixed(3)} cm`],
+        ["Tilt", `${rules.max_tilt_deg}°`],
+        ["Avoid", rules.avoid_all_obstacles ? "All obstacles" : rules.avoid_contact.map(label).join(", ") || "Default"],
+        ["Protected displacement", Object.entries(rules.protected_displacement_m)
+          .map(([name, limit]) => `${label(name)} ≤ ${limit * 1000} mm`).join(", ") || "Default"],
+        ["Preference", rules.prefer_shorter ? "Shortest" : "Fastest"],
+      ]));
+      queue.append(item);
+    }
+    pane.replaceChildren(queue, policies);
+  }
 }
 
 function showFutures() {
@@ -279,7 +299,7 @@ function showFutures() {
   const candidates = byId("candidates");
   if (!shown) {
     byId("prediction-summary").textContent = busy === "predict"
-      ? "Simulating routes…" : "No prediction yet.";
+      ? "Simulating…" : "No prediction.";
     candidates.replaceChildren();
     drawTrace(null, null);
     return;
@@ -470,7 +490,7 @@ function showTelemetry(data) {
   badge("video-status", feed ? "Live" : videoStatus === "unavailable" ? "Unavailable" : "Connecting",
     feed ? "good" : videoStatus === "unavailable" ? "bad" : "neutral");
   byId("stream-overlay").hidden = feed;
-  byId("stream-overlay").textContent = videoStatus === "unavailable" ? "Video unavailable. Physics telemetry remains active." : "Connecting to simulation…";
+  byId("stream-overlay").textContent = videoStatus === "unavailable" ? "Video unavailable." : "Connecting…";
   byId("sim-time").textContent = `t + ${world.time.toFixed(2)} s`;
   if (byId("world-state").parentElement.open) {
     byId("world-state").replaceChildren(...facts([
@@ -508,7 +528,7 @@ function connect() {
     badge("physics-status", "Disconnected", "bad");
     badge("video-status", "Reconnecting", "warn");
     byId("stream-overlay").hidden = false;
-    byId("stream-overlay").textContent = "Disconnected. Reconnecting to Studio…";
+    byId("stream-overlay").textContent = "Reconnecting…";
     setControls();
     setTimeout(connect, 1000);
   };
@@ -540,7 +560,7 @@ function resetEvidence() {
 
 async function predict(path, body, ticket) {
   busy = "predict";
-  feedback("mission-feedback", "Simulating physical futures…");
+  feedback("mission-feedback");
   showFutures();
   renderState();
   const result = await api(path, "POST", body);
@@ -551,7 +571,7 @@ async function predict(path, body, ticket) {
   showContract();
   showFutures();
   feedback("mission-feedback", result.selected_index == null
-    ? result.explanation ?? "No valid future is available." : "", result.selected_index == null ? "warn" : "");
+    ? result.explanation ?? "No valid route." : "", result.selected_index == null ? "warn" : "");
 }
 
 byId("mission-form").addEventListener("submit", async (event) => {
@@ -563,7 +583,7 @@ byId("mission-form").addEventListener("submit", async (event) => {
   startedLocalMission = true;
   busy = "interpret";
   resetEvidence();
-  feedback("mission-feedback", "Interpreting instruction with the local model…");
+  feedback("mission-feedback");
   try {
     const result = await api("/api/missions/interpret", "POST", body);
     if (generation !== ticket) return;
@@ -602,7 +622,7 @@ byId("execute-plan").addEventListener("click", async () => {
   renderState();
   try {
     await api(`/api/plans/${planId}/execute`, "POST");
-    feedback("mission-feedback", "Execution authorized.");
+    feedback("mission-feedback");
     showTelemetry(await api("/api/state"));
   } catch (error) {
     feedback("mission-feedback", error.message, "bad");
@@ -646,7 +666,7 @@ byId("load-preset").addEventListener("click", async () => {
     resetEvidence();
     showContract();
     showTelemetry(await api("/api/state"));
-    feedback("mission-feedback", "Scenario loaded. Interpret & Predict to evaluate its routes.");
+    feedback("mission-feedback", "Scenario loaded.");
     missionInput.focus();
   } catch (error) {
     feedback("mission-feedback", error.message, "bad");
@@ -750,10 +770,12 @@ function renderEditor(editable) {
     tool.disabled = tool.dataset.tool !== "select" && (!editable || (tool.dataset.tool === "move" && !object));
     tool.setAttribute("aria-pressed", String(tool.dataset.tool === sceneTool));
   }
-  byId("editor-hint").textContent = sceneTool === "add"
+  const hint = byId("editor-hint");
+  hint.hidden = sceneTool === "select" && !selectedObject;
+  hint.textContent = sceneTool === "add"
     ? "Click a clear tabletop area to place the object."
     : sceneTool === "move" && object ? `Drag ${object.name} or click a clear tabletop destination.`
-    : `${selectedObject ? `${object?.name ?? label(selectedObject)} selected · ` : ""}Right drag: orbit · Middle drag: pan · Wheel: zoom · F: focus · Home: reset`;
+    : selectedObject ? `${object?.name ?? label(selectedObject)} selected` : "";
 }
 
 function imagePoint(event) {
@@ -936,7 +958,7 @@ byId("emergency-stop").addEventListener("click", async () => {
   try {
     await api("/api/robot/stop", "POST");
     showTelemetry(await api("/api/state"));
-    feedback("mission-feedback", "Emergency stop applied. The tool holds its position and jaw command.", "warn");
+    feedback("mission-feedback", "Stopped. Tool position held.", "warn");
   } catch (error) {
     feedback("mission-feedback", error.message, "bad");
   } finally {
@@ -953,7 +975,7 @@ byId("reset").addEventListener("click", async () => {
     await api("/api/reset", "POST");
     activePreset = null;
     showTelemetry(await api("/api/state"));
-    feedback("mission-feedback", "Startup geometry and robot state restored. Predict again before authorizing.", "warn");
+    feedback("mission-feedback", "Workspace reset.");
   } catch (error) {
     feedback("mission-feedback", error.message, "bad");
   } finally {

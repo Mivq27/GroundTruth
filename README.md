@@ -14,11 +14,15 @@ Open http://127.0.0.1:8000. Run one Uvicorn worker so every browser shares the s
 
 ## Natural-language missions
 
+Use **then**, **after**, **next**, or **finally** to queue up to five deliveries. For example, enter **Move the red box to the green area, then stack the blue box on top of it.** Name a shared restriction explicitly, such as **For both steps, never lift the payload above 34 centimeters.** Attach a step-specific restriction to its delivery. To revise a sequence, start a new mission with the full instruction.
+
+**Predict** validates the first step. **Execute** authorizes the full queue. After each completed step, GroundTruth predicts the next one from the live workspace. A failed prediction or an emergency stop ends the queue. **Details** shows the queued objectives and their rules.
+
 Start the local Ollama service and make sure `qwen3:1.7b` is installed. GroundTruth connects to `127.0.0.1:11434`. If needed, install the model from a terminal where the Ollama CLI is available with `ollama pull qwen3:1.7b`. To use the larger installed model, set `$env:GROUNDTRUTH_OLLAMA_MODEL = 'qwen3:4b'` before launching Uvicorn.
 
-1. Enter **Move the blue box into the green area.** and click **Interpret & Predict**.
-2. Review the Physical Contract and Predictive Futures. Each route lists its measured prediction time, contacts, height and tilt. Open **Physical measurements** for forces, travel and protected displacement.
-3. Click **Authorize execution** to move the robot. **Emergency stop** interrupts execution or cancels a pending continuation. **Reset workspace** restores startup geometry and robot state and invalidates previous plans.
+1. Enter **Move the blue box into the green area.** and click **Predict**.
+2. Open **Details** to review the Physical Contract and Predictive Futures. Each route lists its measured prediction time, contacts, height and tilt. Open **Physical measurements** for forces, travel and protected displacement.
+3. Click **Execute** to authorize motion. **Stop** interrupts execution or cancels a pending continuation. **Scene → Reset workspace** restores startup geometry and robot state and invalidates previous plans.
 4. Enter **Actually, don't lift it above 17 centimeters.** to revise the same mission. The prior objective and other rules carry over. The combined action predicts the new contract.
 
 Use **Trace** on any future to plot positions sampled during its MuJoCo rollout. The solid line is the payload, the dashed line is the tool, and a rejected trace ends at its failed check. The chart uses the obstacle geometry captured for that prediction. The timeline uses backend UTC timestamps. Live telemetry counts unique unintended contact pairs and violated mandatory rule types. Predicted failures stay in the futures panel.
@@ -29,7 +33,7 @@ The two language-selectable policies are stop and notify when no valid route is 
 
 ## Demonstrate adaptation
 
-Studio opens in **Demo mode** with the mission controls, live workspace, and predictive futures in view. Open an individual review panel for contract, telemetry, timeline, or traces. Turn off Demo mode to expand those panels together. **Trace** opens the trajectory for the selected future.
+Studio opens with the mission controls and live workspace in view. Open **Details** for the demo scenarios, predictive futures, contract, telemetry, timeline, and traces. **Trace** opens the trajectory for the selected future.
 
 Right-drag the viewport to orbit, middle-drag to pan, and scroll to zoom. Left-click to select a rendered object. Double-click it or press **F** over the focused viewport to frame it. Press **Home** to restore the perspective camera. The view selector also offers **Top**, **Front**, and **Follow robot**. Camera changes apply to the local shared video feed and leave physics and plans intact.
 
@@ -38,13 +42,13 @@ To edit the scene, choose **Box**, **Wall**, or **Cylinder**, click **Add object
 **Environment quick controls** still let you show, hide, move, or resize the built-in wall and nudge the red object. Added scene obstacles participate in the same live MuJoCo contacts and bounded predictions as the original wall.
 
 1. Select **C · Dynamic obstacle** under **Demo scenarios** and click **Load**. This restores the startup scene, removes the wall, and fills the instruction with a height cap and red-object contact restriction.
-2. Click **Interpret & Predict** and **Authorize execution** for the direct strategy.
-3. Once the blue box starts traveling horizontally, click **Introduce wall** below the live view. It enables an actual wall at center `(0, 0)` with dimensions `(0.074, 0.38, 0.22)` m. The robot holds the payload while evaluating continuations and takes the +Y detour if validated.
+2. Click **Predict** and **Execute** for the direct strategy.
+3. Once the blue box starts traveling horizontally, open **Scene** and click **Introduce wall**. It enables an actual wall at center `(0, 0)` with dimensions `(0.074, 0.38, 0.22)` m. The robot holds the payload while evaluating continuations and takes the +Y detour if validated.
 4. Presets **A** and **B** cover normal delivery and a 17 cm height cap. **D · Blocked mission** starts with a 0.92 m-wide wall and a 17 cm ceiling, so prediction refuses execution. To demonstrate a blocked continuation while already holding the payload, use preset C and apply that wider wall through **Environment controls** during transport.
 
 `PATCH /api/environment` accepts `wall: { enabled, center_xy, dimensions }` and/or `red_center_xy: [x,y]`. Distances are in meters. An owner-thread edit validates the tabletop footprint and a clearance margin against collision geometry before committing. An explicit red-object placement sets the free body's new tabletop pose. The replanner preserves live joint and object state, actuator controls and grip.
 
-Automatic continuation supports settled, bilateral payload holds interrupted during transport or lowering. Pickup, grasp, lift, release and unstable holds require operator intervention. Each mission allows two replan attempts. Each attempt checks at most five complete continuations and budgets 2.5 seconds for prediction. While paused, live physics and monitors continue to run. Edits during a pending replan require the current attempt to finish or an emergency stop. Passive disturbances still use the safety monitors and can stop execution. The timeline reports the measured replan latency and separates predicted rejections from live contacts. Results apply to this MuJoCo scene and model.
+Automatic continuation supports settled, bilateral payload holds interrupted during transport or lowering. Pickup, grasp, lift, release and unstable holds require operator intervention. Each objective allows two adaptive replan attempts, with a 2.5-second prediction budget per attempt. While paused, live physics and monitors continue to run. Edits during a pending replan require the current attempt to finish or an emergency stop. Passive disturbances still use the safety monitors and can stop execution. The timeline reports the measured replan latency and separates predicted rejections from live contacts. Results apply to this MuJoCo scene and model.
 
 ### Mission API
 
@@ -140,10 +144,10 @@ A collision can stall the manual move while the actuator continues applying boun
 node --check groundtruth/static/studio.js
 ```
 
-Run the six real local model demonstrations separately with Ollama running.
+Run the full suite with real local inference enabled, including the sequential mission scenarios.
 
 ```powershell
 $env:GROUNDTRUTH_TEST_OLLAMA = '1'
-.\.venv\Scripts\python.exe -m pytest -q -s tests/test_ollama_integration.py
+.\.venv\Scripts\python.exe -m pytest -q -s
 Remove-Item Env:GROUNDTRUTH_TEST_OLLAMA
 ```

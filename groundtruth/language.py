@@ -62,6 +62,9 @@ Canonical examples: "Move blue_box to destination"; "Never touch fragile_object"
 "Avoid all obstacles"; "Maximum height is 17 cm"; "Replan if an obstacle blocks the route".
 Use deliver for spatial placements too: on top of, next to, in front of, behind, between
 two named objects, or at explicit workspace coordinates. Keep both references in the quote.
+For ordered missions, quote each delivery separately without transition words such as then,
+after, next, or finally. Copy pronouns and destination references like "there" verbatim.
+Keep shared restrictions and their scope in their own clauses.
 """
 
 

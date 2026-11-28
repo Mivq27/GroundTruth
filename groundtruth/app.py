@@ -9,6 +9,7 @@ from typing import Literal
 from uuid import uuid4
 
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi.encoders import jsonable_encoder
 from fastapi.responses import FileResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, FiniteFloat
@@ -20,7 +21,7 @@ from .planning import DeliveryRequest
 from .prediction import Plan, predict
 from .rendering import TARGET_FPS, VideoRenderer
 from .runtime import Decision, ExecutionConflict, SimulationRuntime
-from .semantics import verify_interpretation
+from .sequences import compile_mission
 from .simulation import Simulation
 from .world import DEFAULT_WORKSPACE, MAX_SCENE_OBJECTS, SceneObject, WorkspaceConfig
 
@@ -179,7 +180,7 @@ def create_app(
             "simulation": "error" if runtime.error else "running",
             "video": app.state.video.status,
             "world": asdict(state),
-            "execution": asdict(execution) if execution else None,
+            "execution": jsonable_encoder(execution),
             "environment": asdict(workspace),
             "planning": planning,
             "workspace_revision": runtime.workspace_revision,
@@ -305,6 +306,7 @@ def create_app(
 
     async def make_plan(
         request: DeliveryRequest, mission_id: str | None = None, mission_revision: int | None = None,
+        *, reserve_zone: bool = False,
     ):
         nonlocal planning
         try:
@@ -315,11 +317,19 @@ def create_app(
             raise HTTPException(409, "A prediction is already running.")
         planning = True
         try:
-            revision, source = await run_on_owner(app.state.runtime.planning_source)
+            # Let released objects settle after startup or a reset before capturing their velocities.
+            for _ in range(40):
+                snapshot = await run_on_owner(app.state.runtime.planning_source)
+                if snapshot is not None:
+                    break
+                await asyncio.sleep(.025)
+            else:
+                raise HTTPException(409, "The workspace is still settling. Run prediction again.")
+            revision, source = snapshot
             available = {"blue_box", "fragile_object", "wall", *(item.id for item in source.config.obstacles)}
             if set(request.constraints.avoid_contact) - available:
                 raise HTTPException(422, "A named obstacle is no longer in the scene. Review the contact restriction.")
-            plan = await asyncio.to_thread(predict, source, request)
+            plan = await asyncio.to_thread(predict, source, request, reserve_zone=reserve_zone)
         finally:
             planning = False
         events = ()
@@ -363,7 +373,7 @@ def create_app(
             interpreted = Decision(None, "interpreted", f"Instruction interpreted by {inference.model}.")
             world, _, config = runtime.scene()
             try:
-                contract = verify_interpretation(
+                contract = compile_mission(
                     body.instruction, inference.interpretation, available_references(world, config.obstacles),
                     previous.contract if previous else None,
                 )
@@ -399,7 +409,11 @@ def create_app(
     @app.post("/api/missions/{mission_id}/plans", status_code=201)
     async def plan_mission(mission_id: str, body: MissionRevision):
         mission = get_mission(mission_id, body.revision)
-        return await make_plan(mission.contract.delivery, mission_id, body.revision)
+        first = mission.contract.delivery
+        reserve_zone = first.destination == "destination" and any(
+            step.destination == "destination" and step.target != first.target for step in mission.contract.next_deliveries
+        )
+        return await make_plan(first, mission_id, body.revision, reserve_zone=reserve_zone)
 
     @app.post("/api/plans", status_code=201)
     async def create_plan(request: DeliveryRequest):
@@ -427,17 +441,21 @@ def create_app(
         saved = get_plan(plan_id)
         runtime = app.state.runtime
         async with mission_lock:
+            queue = ()
+            displacement = None
             if saved.mission_id is not None:
                 if saved.mission_id == editing_id:
                     raise HTTPException(409, "Wait for the mission edit, then run a fresh prediction.")
-                get_mission(saved.mission_id, saved.mission_revision)
-            await run_on_owner(lambda sim: runtime.execute(sim, plan_id, saved.workspace_revision, saved.plan))
+                contract = get_mission(saved.mission_id, saved.mission_revision).contract
+                queue, displacement = contract.next_deliveries, contract.mission_displacement_m
+            await run_on_owner(
+                lambda sim: runtime.execute(sim, plan_id, saved.workspace_revision, saved.plan, queue, displacement)
+            )
         return {"plan_id": plan_id, "strategy": saved.plan.selected.strategy.name, "status": "accepted"}
 
     @app.get("/api/execution")
     async def execution_status():
-        status = app.state.runtime.execution_status()
-        return asdict(status) if status else None
+        return jsonable_encoder(app.state.runtime.execution_status())
 
     @app.get("/api/execution/futures")
     async def execution_futures():

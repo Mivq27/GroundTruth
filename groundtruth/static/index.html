@@ -1,244 +1,256 @@
 <!doctype html>
 <html lang="en">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="color-scheme" content="dark">
-  <title>GroundTruth Studio</title>
-  <link rel="stylesheet" href="/static/studio.css">
-  <script src="/static/studio.js" defer></script>
-</head>
-<body class="demo-mode">
-  <header class="topbar">
-    <a class="brand" href="/" aria-label="GroundTruth Studio home">
-      <svg class="brand-mark" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 11V3h10M21 13v8H11M7 17V7h10M17 7v10H7" fill="none" stroke="currentColor" stroke-width="1.5"/><circle cx="12" cy="12" r="1.5" fill="currentColor"/></svg>
-      <span>GroundTruth</span><span class="brand-suffix">Studio</span>
-    </a>
-    <div class="system-status" aria-label="System status">
-      <span class="status-pair"><span>Local AI</span><strong id="language-status" class="status neutral">Checking</strong></span>
-      <span class="status-pair"><span>Physics</span><strong id="physics-status" class="status neutral">Connecting</strong></span>
-      <span class="status-pair"><span>Video</span><strong id="video-status" class="status neutral">Waiting</strong></span>
-    </div>
-    <button id="demo-mode" class="button" type="button" aria-pressed="true">Demo mode</button>
-  </header>
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="color-scheme" content="dark">
+    <title>GroundTruth Studio</title>
+    <link rel="stylesheet" href="/static/studio.css">
+    <script src="/static/studio.js" defer></script>
+  </head>
+  <body class="demo-mode">
+    <header class="topbar">
+      <a class="brand" href="/" aria-label="GroundTruth Studio home">
+        <svg class="brand-mark" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 11V3h10M21 13v8H11M7 17V7h10M17 7v10H7" fill="none" stroke="currentColor" stroke-width="1.5"/><circle cx="12" cy="12" r="1.5" fill="currentColor"/></svg>
+        <span>GroundTruth</span>
+      </a>
+    </header>
 
-  <main class="studio">
-    <div class="studio-grid">
-      <div class="column command-column">
-        <section class="panel mission-panel" aria-labelledby="mission-title">
-          <div class="panel-head"><h2 id="mission-title">Mission</h2><button id="new-mission" class="text-button" type="button" hidden>New mission</button></div>
-          <div class="panel-body">
-            <form id="mission-form">
-              <label for="mission-instruction" id="instruction-label">Task instruction</label>
-              <textarea id="mission-instruction" rows="4" maxlength="1000" required placeholder="Move the blue box into the green area."></textarea>
-              <button id="interpret-predict" class="button primary full" type="submit" disabled>Interpret &amp; Predict <span aria-hidden="true">→</span></button>
-            </form>
-            <div class="preset-row">
-              <label for="presets">Demo scenarios</label>
-              <div class="input-group">
-                <select id="presets" aria-label="Demo scenario">
-                  <option value="normal">A · Normal delivery</option>
-                  <option value="height">B · 17 cm height cap</option>
-                  <option value="adaptive">C · Dynamic obstacle</option>
-                  <option value="blocked">D · Blocked mission</option>
-                </select>
-                <button id="load-preset" class="button" type="button" title="Reset the workspace and load the scenario" disabled>Load</button>
+    <main class="studio">
+      <div class="studio-grid">
+        <div class="column command-column">
+          <section class="panel mission-panel" aria-label="Mission">
+
+            <div class="panel-body">
+              <form id="mission-form">
+                <label for="mission-instruction" id="instruction-label" class="sr-only">Instruction</label>
+                <textarea id="mission-instruction" rows="4" maxlength="1000" required placeholder="Move the blue box into the green area."></textarea>
+                <button id="interpret-predict" class="button primary full" type="submit" disabled>Predict</button>
+              </form>
+              <p id="mission-feedback" class="feedback" role="status"></p>
+              <div class="authorization">
+                <button id="execute-plan" aria-label="Authorize execution" class="button execute full" type="button" disabled>Execute</button>
+                <button id="emergency-stop" aria-label="Emergency stop" class="button emergency full" type="button" disabled>Stop</button>
               </div>
             </div>
-            <p id="mission-feedback" class="feedback" role="status"></p>
-            <div class="authorization">
-              <button id="predict-current" class="button full" type="button" hidden>Predict current contract</button>
-              <button id="execute-plan" class="button execute full" type="button" disabled><span aria-hidden="true">▶</span> Authorize execution</button>
-              <button id="emergency-stop" class="button emergency full" type="button" disabled><span aria-hidden="true">■</span> Emergency stop</button>
-            </div>
-          </div>
-        </section>
+          </section>
 
-      </div>
-
-      <div class="column workspace-column">
-        <section class="panel workspace" aria-labelledby="workspace-title">
-          <div class="panel-head">
-            <div class="head-inline"><h2 id="workspace-title">Physical workspace</h2><span class="engine-label">MuJoCo</span></div>
-            <output id="sim-time" class="mono muted">—</output>
-          </div>
-          <div class="viewport-toolbar">
-            <div class="editor-toolbar control-row" role="group" aria-label="Scene editing tools">
-              <button class="button" type="button" data-tool="select" aria-pressed="true">Select</button>
-              <button class="button" type="button" data-tool="move" aria-pressed="false" disabled>Move</button>
-              <select id="object-kind" aria-label="Object type"><option value="box">Box</option><option value="wall">Wall</option><option value="cylinder">Cylinder</option></select>
-              <button class="button" type="button" data-tool="add" aria-pressed="false">Add object</button>
-              <button class="button" type="button" id="delete-object" disabled>Delete</button>
-              <select id="view-select" aria-label="Camera view"><option value="isometric">Perspective</option><option value="top">Top</option><option value="front">Front</option><option value="follow">Follow robot</option><option value="free" disabled>Free view</option></select>
-              <button id="reset-view" class="button" type="button" title="Reset camera (Home)">Reset view</button>
-            </div>
-          </div>
-          <div id="viewport" class="stream" tabindex="0" aria-label="Interactive simulation viewport">
-            <img id="video" src="/video.mjpg" alt="Live MuJoCo view of the Cartesian gantry and workbench">
-            <p id="stream-overlay" class="stream-overlay" role="status">Connecting to simulation…</p>
-          </div>
-          <div class="workspace-footer">
-            <p id="editor-hint" class="small muted">Right drag to orbit · Middle drag to pan · Scroll to zoom · F to focus</p>
-            <p id="camera-feedback" class="feedback" role="status"></p>
-            <form id="object-properties" hidden>
-              <strong id="object-name"></strong>
-              <div class="property-grid">
-                <label>X<input name="x" type="number" step="any" required></label>
-                <label>Y<input name="y" type="number" step="any" required></label>
-                <label><span id="object-length-label">Length</span><input name="length" type="number" min=".015" step="any" required></label>
-                <label id="object-width-label">Width<input name="width" type="number" min=".015" step="any" required></label>
-                <label>Height<input name="height" type="number" min=".015" max=".65" step="any" required></label>
-                <button class="button" type="submit">Apply (m)</button>
-              </div>
-            </form>
-          </div>
-        </section>
-
-        <section class="panel judge-controls" aria-labelledby="judge-title">
-          <div class="panel-head"><h2 id="judge-title">Environment</h2><button id="reset" class="text-button" title="Restore startup geometry and robot state" type="button" disabled>Reset workspace</button></div>
-          <div class="panel-body">
-            <div id="quick-environment" class="control-row" role="group" aria-label="Wall and protected object controls">
-              <button class="button" type="button" data-environment="toggle">Toggle wall</button>
-              <button class="button" type="button" data-environment="wall-left">Wall ←</button>
-              <button class="button" type="button" data-environment="wall-right">Wall →</button>
-              <button class="button" type="button" data-environment="narrower">Narrower</button>
-              <button class="button" type="button" data-environment="wider">Wider</button>
-              <button class="button" type="button" data-environment="red-left">Red object ←</button>
-              <button class="button" type="button" data-environment="red-right">Red object →</button>
-              <button id="introduce-wall" class="button warning" type="button" disabled>Introduce wall</button>
-            </div>
-            <p id="obstacle-hint" class="small muted"></p>
-            <p id="environment-feedback" class="feedback" role="status"></p>
-          </div>
-        </section>
-
-        <div class="workspace-insights">
-        <details class="panel disclosure telemetry-panel" data-review>
-          <summary>Live telemetry <span id="live-phase" class="mono muted">Waiting for physics</span></summary>
-          <dl id="telemetry" class="metric-grid">
-            <div><dt>Inference</dt><dd id="metric-inference">—</dd></div>
-            <div><dt>Prediction</dt><dd id="metric-prediction">—</dd></div>
-            <div><dt>Replanning</dt><dd id="metric-replanning">—</dd></div>
-            <div><dt>Futures</dt><dd id="metric-futures">—</dd></div>
-            <div><dt>Rejected</dt><dd id="metric-rejected">—</dd></div>
-            <div><dt>Unintended contacts</dt><dd id="metric-contacts">—</dd></div>
-            <div><dt>Contract violations</dt><dd id="metric-violations">—</dd></div>
-            <div><dt>Peak payload height</dt><dd id="metric-height">—</dd></div>
-          </dl>
-          <details class="state-details"><summary>Robot and object state</summary><dl id="world-state" class="facts"></dl></details>
-        </details>
-
-        <details id="trace-panel" class="panel disclosure trace-panel" data-review>
-          <summary>Predicted trajectory <span class="engine-label">Top view · XY</span></summary>
-          <div class="panel-body">
-            <p id="trace-caption" class="muted small">Select a future to inspect its sampled MuJoCo trajectory.</p>
-            <svg id="trace" viewBox="0 0 440 188" role="img" aria-label="Sampled top-down trajectory" hidden></svg>
-            <div id="trace-legend" class="legend trace-legend" hidden><span class="green">Payload</span><span class="blue trace-tool">Tool</span><span class="amber">Obstacles at planning time</span></div>
-          </div>
-        </details>
         </div>
 
-        <details class="panel disclosure" id="environment-panel">
-          <summary>Precise environment placement</summary>
-          <div class="panel-body environment-grid">
-            <form id="wall-form">
-              <fieldset id="wall-controls" disabled>
-                <legend>Wall placement in meters</legend>
-                <label class="checkbox"><input name="enabled" type="checkbox"> Wall enabled</label>
-                <div class="number-grid two">
-                  <label>Center X<input name="x" type="number" step="any" required></label>
-                  <label>Center Y<input name="y" type="number" step="any" required></label>
+        <div class="column workspace-column">
+        <section class="panel workspace" aria-label="Physical workspace">
+            <div class="viewport-toolbar">
+              <details class="viewport-menu" name="viewport-menu">
+                <summary>Scene</summary>
+                <div class="menu-body">
+                  <div class="editor-toolbar control-row" role="group" aria-label="Scene tools">
+                    <button class="button" type="button" data-tool="select" aria-pressed="true">Select</button>
+                    <button class="button" type="button" data-tool="move" aria-pressed="false" disabled>Move</button>
+                    <select id="object-kind" aria-label="Object type"><option value="box">Box</option><option value="wall">Wall</option><option value="cylinder">Cylinder</option></select>
+                    <button class="button" type="button" data-tool="add" aria-pressed="false">Add object</button>
+                    <button class="button" type="button" id="delete-object" disabled>Delete</button>
+                  </div>
+                  <p id="editor-hint" class="small muted" hidden></p>
+                  <form id="object-properties" hidden>
+                    <strong id="object-name"></strong>
+                    <div class="property-grid">
+                      <label>X<input name="x" type="number" step="any" required></label>
+                      <label>Y<input name="y" type="number" step="any" required></label>
+                      <label><span id="object-length-label">Length</span><input name="length" type="number" min=".015" step="any" required></label>
+                      <label id="object-width-label">Width<input name="width" type="number" min=".015" step="any" required></label>
+                      <label>Height<input name="height" type="number" min=".015" max=".65" step="any" required></label>
+                      <button class="button" type="submit">Apply (m)</button>
+                    </div>
+                  </form>
+                  <section class="panel judge-controls" aria-labelledby="judge-title">
+                    <div class="panel-head"><h2 id="judge-title">Environment</h2><button id="reset" class="text-button" title="Restore startup geometry and robot state" type="button" disabled>Reset workspace</button></div>
+                    <div class="panel-body">
+                      <div id="quick-environment" class="control-row" role="group" aria-label="Wall and protected object controls">
+                        <button class="button" type="button" data-environment="toggle">Toggle wall</button>
+                        <button class="button" type="button" data-environment="wall-left">Wall ←</button>
+                        <button class="button" type="button" data-environment="wall-right">Wall →</button>
+                        <button class="button" type="button" data-environment="narrower">Narrower</button>
+                        <button class="button" type="button" data-environment="wider">Wider</button>
+                        <button class="button" type="button" data-environment="red-left">Red object ←</button>
+                        <button class="button" type="button" data-environment="red-right">Red object →</button>
+                        <button id="introduce-wall" class="button warning" type="button" disabled>Introduce wall</button>
+                      </div>
+                      <p id="obstacle-hint" class="small muted"></p>
+                      <p id="environment-feedback" class="feedback" role="status"></p>
+                    </div>
+                  </section>
                 </div>
-                <div class="number-grid three">
-                  <label>Length X<input name="length" type="number" min=".015" step="any" required></label>
-                  <label>Width Y<input name="width" type="number" min=".015" step="any" required></label>
-                  <label>Height<input name="height" type="number" min=".015" max=".65" step="any" required></label>
+              </details>
+              <details class="viewport-menu" name="viewport-menu">
+                <summary>Camera</summary>
+                <div class="menu-body camera-menu">
+                  <select id="view-select" aria-label="Camera view"><option value="isometric">Perspective</option><option value="top">Top</option><option value="front">Front</option><option value="follow">Follow robot</option><option value="free" disabled>Free view</option></select>
+                  <button id="reset-view" class="button" type="button" title="Reset camera (Home)">Reset view</button>
+                  <p class="small muted">Right drag to orbit &middot; Middle drag to pan &middot; Scroll to zoom &middot; F to focus</p>
                 </div>
-                <button class="button full" type="submit">Apply wall placement</button>
-              </fieldset>
-            </form>
-            <form id="red-form">
-              <fieldset id="red-controls" disabled>
-                <legend>Red object placement in meters</legend>
-                <div class="number-grid two">
-                  <label>Center X<input name="x" type="number" step="any" required></label>
-                  <label>Center Y<input name="y" type="number" step="any" required></label>
-                </div>
-                <button class="button full" type="submit">Place red object</button>
-              </fieldset>
-            </form>
-          </div>
-        </details>
-      </div>
-
-      <div class="column evidence-column">
-        <section class="panel mission-summary" aria-label="Mission status">
-          <div class="panel-head"><h2>Status</h2><strong id="mission-state" class="status neutral">Idle</strong></div>
-          <div class="panel-body">
-            <strong id="mission-objective" class="mission-objective" hidden></strong>
-            <p id="selected-strategy" class="mono" hidden></p>
-            <p id="execution-caption" class="muted small">No plan selected.</p>
-          </div>
-        </section>
-        <section class="panel futures-panel" aria-labelledby="futures-title">
-          <div class="panel-head"><h2 id="futures-title">Predictive Futures</h2><span id="future-count" class="mono muted"></span></div>
-          <div class="panel-body">
-            <div id="future-tabs" class="tabs" hidden>
-              <button id="initial-futures" class="button" type="button" aria-pressed="true">Initial</button>
-              <button id="adaptive-futures" class="button" type="button" aria-pressed="false">Continuation</button>
+              </details>
+              <p id="camera-feedback" class="feedback" role="status"></p>
             </div>
-            <p id="prediction-summary" class="muted small">No prediction yet.</p>
-            <table id="future-table" class="future-table" aria-label="Predictive futures" hidden>
-              <thead><tr><th scope="col">Strategy</th><th scope="col">Result</th><th scope="col">Time</th><th scope="col">Trace</th></tr></thead>
-              <tbody id="candidates"></tbody>
-            </table>
-          </div>
-        </section>
-        <details class="panel disclosure" data-review>
-          <summary>Physical Contract <span id="revision" class="mono muted"></span></summary>
-          <div class="panel-body" id="contract">
-            <p class="empty">Interpret an instruction to review the objective, constraints, and preferences.</p>
-          </div>
-        </details>
+            <div id="viewport" class="stream" tabindex="0" aria-label="Interactive simulation viewport">
+              <img id="video" src="/video.mjpg" alt="Live MuJoCo view of the Cartesian gantry and workbench">
+              <p id="stream-overlay" class="stream-overlay" role="status">Connecting&hellip;</p>
+            </div>
+          </section>
 
-        <details class="panel disclosure">
-          <summary>Advanced controls</summary>
-          <div class="panel-body">
-            <form id="manual-form">
-              <fieldset id="manual-controls" disabled>
-                <legend>Manual tool position in meters</legend>
-                <div class="number-grid three">
-                  <label>X<input name="x" type="number" step="any" value="-0.45" min="-0.62" max="0.62" required></label>
-                  <label>Y<input name="y" type="number" step="any" value="0" min="-0.4" max="0.4" required></label>
-                  <label>Z<input name="z" type="number" step="any" value="0.34" min="0.035" max="0.49" required></label>
-                </div>
-                <button class="button full" type="submit">Move to target</button>
-                <div class="number-grid two">
-                  <button class="button" type="button" data-manual="grasp">Grasp</button>
-                  <button class="button" type="button" data-manual="release">Release</button>
-                </div>
-              </fieldset>
-            </form>
-            <form id="structured-form">
-              <fieldset id="structured-controls" disabled>
-                <legend>Structured prediction</legend>
-                <div class="number-grid two">
-                  <label>Payload<select name="target"><option value="blue_box">Blue box</option><option value="fragile_object">Red object</option></select></label>
-                  <label>Destination<select name="destination"><option value="destination">Green zone</option></select></label>
-                </div>
-                <label>Max height in meters<input name="height" type="number" min="0" step="any" placeholder="Optional"></label>
-                <button class="button full" type="submit">Predict structured delivery</button>
-              </fieldset>
-            </form>
-            <p id="manual-feedback" class="feedback" role="status"></p>
-          </div>
-        </details>
+        </div>
 
-        <details class="panel disclosure timeline-panel" data-review>
-          <summary>Decision timeline <span class="engine-label">UTC</span></summary>
-          <div class="panel-body">
-            <p id="timeline-empty" class="empty">Mission events appear here as they occur.</p>
-            <ol id="timeline" class="timeline"></ol>
+        <div class="column evidence-column">
+          <section class="panel mission-summary" aria-label="Mission status">
+
+            <div class="panel-body">
+              <strong id="mission-state" class="status neutral">Idle</strong>
+              <strong id="mission-objective" class="mission-objective" hidden></strong>
+              <p id="selected-strategy" class="mono" hidden></p>
+              <p id="execution-caption" class="muted small"></p>
+            </div>
+          </section>
+          <details id="details-panel" class="disclosure">
+            <summary>Details</summary>
+            <div class="details-body">
+              <div class="preset-row">
+                <label for="presets">Demo scenarios</label>
+                <div class="input-group">
+                  <select id="presets" aria-label="Demo scenario">
+                    <option value="normal">A · Normal delivery</option>
+                    <option value="height">B · 17 cm height cap</option>
+                    <option value="adaptive">C · Dynamic obstacle</option>
+                    <option value="blocked">D · Blocked mission</option>
+                  </select>
+                  <button id="load-preset" class="button" type="button" title="Reset the workspace and load the scenario" disabled>Load</button>
+                </div>
+              </div>
+              <button id="new-mission" class="text-button" type="button" hidden>New mission</button>
+              <button id="predict-current" class="button" type="button" hidden>Predict current contract</button>
+              <section class="panel futures-panel" aria-labelledby="futures-title">
+                <div class="panel-head"><h2 id="futures-title">Predictive Futures</h2><span id="future-count" class="mono muted"></span></div>
+                <div class="panel-body">
+                  <div id="future-tabs" class="tabs" hidden>
+                    <button id="initial-futures" class="button" type="button" aria-pressed="true">Initial</button>
+                    <button id="adaptive-futures" class="button" type="button" aria-pressed="false">Continuation</button>
+                  </div>
+                  <p id="prediction-summary" class="muted small">No prediction.</p>
+                  <table id="future-table" class="future-table" aria-label="Predictive futures" hidden>
+                    <thead><tr><th scope="col">Strategy</th><th scope="col">Result</th><th scope="col">Time</th><th scope="col">Trace</th></tr></thead>
+                    <tbody id="candidates"></tbody>
+                  </table>
+                </div>
+              </section>
+              <details class="panel disclosure" data-review>
+                <summary>Physical Contract <span id="revision" class="mono muted"></span></summary>
+                <div class="panel-body" id="contract">
+                  <p class="empty">No contract.</p>
+                </div>
+              </details>
+
+              <details class="panel disclosure">
+                <summary>Advanced controls</summary>
+                <div class="panel-body">
+                  <form id="manual-form">
+                    <fieldset id="manual-controls" disabled>
+                      <legend>Manual tool position in meters</legend>
+                      <div class="number-grid three">
+                        <label>X<input name="x" type="number" step="any" value="-0.45" min="-0.62" max="0.62" required></label>
+                        <label>Y<input name="y" type="number" step="any" value="0" min="-0.4" max="0.4" required></label>
+                        <label>Z<input name="z" type="number" step="any" value="0.34" min="0.035" max="0.49" required></label>
+                      </div>
+                      <button class="button full" type="submit">Move to target</button>
+                      <div class="number-grid two">
+                        <button class="button" type="button" data-manual="grasp">Grasp</button>
+                        <button class="button" type="button" data-manual="release">Release</button>
+                      </div>
+                    </fieldset>
+                  </form>
+                  <form id="structured-form">
+                    <fieldset id="structured-controls" disabled>
+                      <legend>Structured prediction</legend>
+                      <div class="number-grid two">
+                        <label>Payload<select name="target"><option value="blue_box">Blue box</option><option value="fragile_object">Red object</option></select></label>
+                        <label>Destination<select name="destination"><option value="destination">Green zone</option></select></label>
+                      </div>
+                      <label>Max height in meters<input name="height" type="number" min="0" step="any" placeholder="Optional"></label>
+                      <button class="button full" type="submit">Predict structured delivery</button>
+                    </fieldset>
+                  </form>
+                  <p id="manual-feedback" class="feedback" role="status"></p>
+                </div>
+              </details>
+
+              <details class="panel disclosure timeline-panel" data-review>
+                <summary>Decision timeline <span class="engine-label">UTC</span></summary>
+                <div class="panel-body">
+                  <p id="timeline-empty" class="empty">No events.</p>
+                  <ol id="timeline" class="timeline"></ol>
+                </div>
+              </details>
+              <div class="workspace-insights">
+                <details class="panel disclosure telemetry-panel" data-review>
+                  <summary>Live telemetry <span id="live-phase" class="mono muted">Waiting for physics</span></summary>
+                  <dl id="telemetry" class="metric-grid">
+                    <div><dt>Inference</dt><dd id="metric-inference">—</dd></div>
+                    <div><dt>Prediction</dt><dd id="metric-prediction">—</dd></div>
+                    <div><dt>Replanning</dt><dd id="metric-replanning">—</dd></div>
+                    <div><dt>Futures</dt><dd id="metric-futures">—</dd></div>
+                    <div><dt>Rejected</dt><dd id="metric-rejected">—</dd></div>
+                    <div><dt>Unintended contacts</dt><dd id="metric-contacts">—</dd></div>
+                    <div><dt>Contract violations</dt><dd id="metric-violations">—</dd></div>
+                    <div><dt>Peak payload height</dt><dd id="metric-height">—</dd></div>
+                  </dl>
+                  <details class="state-details"><summary>Robot and object state</summary><dl id="world-state" class="facts"></dl></details>
+                </details>
+
+                <details id="trace-panel" class="panel disclosure trace-panel" data-review>
+                  <summary>Predicted trajectory <span class="engine-label">Top view · XY</span></summary>
+                  <div class="panel-body">
+                    <p id="trace-caption" class="muted small">Select a route.</p>
+                    <svg id="trace" viewBox="0 0 440 188" role="img" aria-label="Sampled top-down trajectory" hidden></svg>
+                    <div id="trace-legend" class="legend trace-legend" hidden><span class="green">Payload</span><span class="blue trace-tool">Tool</span><span class="amber">Obstacles at planning time</span></div>
+                  </div>
+                </details>
+              </div>
+
+            <details class="panel disclosure" id="environment-panel">
+              <summary>Precise environment placement</summary>
+              <div class="panel-body environment-grid">
+                <form id="wall-form">
+                  <fieldset id="wall-controls" disabled>
+                    <legend>Wall placement in meters</legend>
+                    <label class="checkbox"><input name="enabled" type="checkbox"> Wall enabled</label>
+                    <div class="number-grid two">
+                      <label>Center X<input name="x" type="number" step="any" required></label>
+                      <label>Center Y<input name="y" type="number" step="any" required></label>
+                    </div>
+                    <div class="number-grid three">
+                      <label>Length X<input name="length" type="number" min=".015" step="any" required></label>
+                      <label>Width Y<input name="width" type="number" min=".015" step="any" required></label>
+                      <label>Height<input name="height" type="number" min=".015" max=".65" step="any" required></label>
+                    </div>
+                    <button class="button full" type="submit">Apply wall placement</button>
+                  </fieldset>
+                </form>
+                <form id="red-form">
+                  <fieldset id="red-controls" disabled>
+                    <legend>Red object placement in meters</legend>
+                    <div class="number-grid two">
+                      <label>Center X<input name="x" type="number" step="any" required></label>
+                      <label>Center Y<input name="y" type="number" step="any" required></label>
+                    </div>
+                    <button class="button full" type="submit">Place red object</button>
+                  </fieldset>
+                </form>
+              </div>
+            </details>
+            <div class="system-status" aria-label="System status">
+              <span class="status-pair"><span>Local AI</span><strong id="language-status" class="status neutral">Checking</strong></span>
+              <span class="status-pair"><span>Physics</span><strong id="physics-status" class="status neutral">Connecting</strong></span>
+              <span class="status-pair"><span>Video</span><strong id="video-status" class="status neutral">Waiting</strong></span>
+            </div>
+            <button id="demo-mode" class="button" type="button" aria-pressed="true">Demo mode</button>
+            <output id="sim-time" class="mono muted">&mdash;</output>
           </div>
         </details>
       </div>
