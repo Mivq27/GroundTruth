@@ -4,7 +4,7 @@ const video = byId("video");
 const wallForm = byId("wall-form");
 const redForm = byId("red-form");
 const objectLabels = {
-  blue_box: "Blue box", fragile_object: "Red object", destination: "Green zone", wall: "Wall",
+  blue_box: "Blue box", fragile_object: "Red box", destination: "Green zone", wall: "Wall",
   palm: "Gripper palm", left_jaw: "Left jaw", right_jaw: "Right jaw",
 };
 const states = {
@@ -67,6 +67,14 @@ function explain(reason) {
 }
 function contactLabel(id, environment) {
   return environment?.obstacles.find((object) => object.id === id)?.name ?? label(id);
+}
+
+function destinationLabel(destination) {
+  if (typeof destination === "string") return label(destination);
+  if (destination.kind === "position") return `Workspace (${destination.position.join(", ")} m)`;
+  const relation = { on_top: "On top of", next_to: "Next to", front_of: "In front of", behind: "Behind", between: "Between" };
+  return `${relation[destination.kind]} ${destination.references
+    .map((id) => contactLabel(id, telemetry?.environment)).join(" and ")}`;
 }
 
 function predictedReason(outcome, environment) {
@@ -177,9 +185,13 @@ function renderState() {
 
   const selected = initialPlan?.candidates[initialPlan.selected_index];
   const strategy = active?.strategy ?? selected?.strategy.name;
+  const delivery = mission?.contract.delivery ?? initialPlan?.request;
+  byId("mission-objective").hidden = !delivery;
+  byId("mission-objective").textContent = delivery
+    ? `${label(delivery.target)} → ${destinationLabel(delivery.destination)}` : "";
   byId("selected-strategy").hidden = !strategy;
-  byId("selected-strategy").textContent = strategy ? `Selected route · ${strategy}` : "";
-  let caption = "Predict a route to authorize motion.";
+  byId("selected-strategy").textContent = strategy ? `Route / ${strategy}` : "";
+  let caption = "No plan selected.";
   if (actual?.outcome?.unintended_contacts.length) {
     caption = `Live contact: ${actual.outcome.unintended_contacts[0]
       .map((id) => contactLabel(id, telemetry.environment)).join(" ↔ ")}.`;
@@ -234,7 +246,8 @@ function showContract() {
   }
   const controls = delivery.constraints;
   const title = make("p", null, "contract-objective");
-  title.append(document.createTextNode(label(delivery.target)), make("span", "→"), document.createTextNode(label(delivery.destination)));
+  title.append(document.createTextNode(label(delivery.target)), make("span", "→"),
+    document.createTextNode(destinationLabel(delivery.destination)));
   const constraints = make("div", null, "contract-section");
   constraints.append(make("h3", "Mandatory constraints"), facts([
     ["Height ceiling", controls.max_transport_height_m == null ? "No added limit"
@@ -262,10 +275,11 @@ function showFutures() {
   byId("initial-futures").setAttribute("aria-pressed", String(viewedAttempt === "initial"));
   byId("adaptive-futures").setAttribute("aria-pressed", String(viewedAttempt === "continuation"));
   byId("future-count").textContent = shown ? `${shown.candidates.length} evaluated` : "";
+  byId("future-table").hidden = !shown?.candidates.length;
   const candidates = byId("candidates");
   if (!shown) {
     byId("prediction-summary").textContent = busy === "predict"
-      ? "Simulating candidate routes…" : "Candidate routes appear here after prediction.";
+      ? "Simulating routes…" : "No prediction yet.";
     candidates.replaceChildren();
     drawTrace(null, null);
     return;
@@ -278,14 +292,12 @@ function showFutures() {
     const { outcome, strategy, prediction_ms: milliseconds } = candidate;
     const accepted = outcome.delivered;
     const chosen = index === shown.selected_index;
-    const card = make("li", null, `candidate ${accepted ? "accepted" : "rejected"}${chosen ? " chosen" : ""}`);
-    const heading = make("div", null, "candidate-title");
-    heading.append(make("strong", strategy.name),
-      make("span", chosen ? "Selected · Accepted" : accepted ? "Accepted" : "Rejected", `status ${accepted ? "good" : "bad"}`));
+    const row = make("tr", null, `candidate ${accepted ? "accepted" : "rejected"}${chosen ? " chosen" : ""}`);
+    const description = make("td");
+    description.append(make("strong", strategy.name));
     const collisions = outcome.unintended_contacts
       .map((pair) => pair.map((id) => contactLabel(id, shown.environment)).join(" ↔ ")).join(", ");
-    const foot = make("div", null, "candidate-foot");
-    const inspect = make("button", "Trace", "text-button");
+    const inspect = make("button", "↗", "text-button trace-action");
     inspect.type = "button";
     inspect.setAttribute("aria-label", `Inspect ${strategy.name} trace`);
     inspect.setAttribute("aria-pressed", String(index === selectedCandidate));
@@ -296,22 +308,27 @@ function showFutures() {
       byId("trace-panel").open = true;
       byId("trace-panel").scrollIntoView({ block: "nearest" });
     });
-    foot.append(make("span", `${duration(milliseconds)} · ${(outcome.max_transport_height_m * 100).toFixed(1)} cm peak · ${outcome.max_tilt_deg.toFixed(1)}° tilt`), inspect);
     const detail = make("details");
-    detail.append(make("summary", "Physical measurements"), facts([
+    detail.append(make("summary", "Measurements"), facts([
       ["Simulated time", `${outcome.duration_s.toFixed(2)} s`],
+      ["Peak height", `${(outcome.max_transport_height_m * 100).toFixed(1)} cm`],
+      ["Peak tilt", `${outcome.max_tilt_deg.toFixed(1)}°`],
       ["Tool travel", `${outcome.travel_distance_m.toFixed(3)} m`],
       ["Peak contact force", `${outcome.max_contact_force_n.toFixed(2)} N`],
       ["Unintended force", `${outcome.max_unintended_force_n.toFixed(2)} N`],
       ["Protected displacement", Object.entries(outcome.protected_displacement_m)
         .map(([name, meters]) => `${label(name)} ${(meters * 1000).toFixed(2)} mm`).join(", ") || "—"],
       ["Violated rules", outcome.contract_violations.map(label).join(", ") || "None"],
+      ["Predicted contacts", collisions || "None"],
       ["Diagnostic", outcome.reason ?? "Completed"],
     ]));
-    card.append(heading);
-    if (!accepted) card.append(make("p", predictedReason(outcome, shown.environment), "reason failure"));
-    card.append(make("p", `Predicted collisions: ${collisions || "none"}`, "reason"), foot, detail);
-    return card;
+    if (!accepted) description.append(make("p", predictedReason(outcome, shown.environment), "reason failure"));
+    description.append(detail);
+    const trace = make("td");
+    trace.append(inspect);
+    row.append(description, make("td", chosen ? "Selected" : accepted ? "Accepted" : "Rejected", "result-cell"),
+      make("td", duration(milliseconds), "mono time-cell"), trace);
+    return row;
   }));
   drawTrace(shown.candidates[selectedCandidate], shown.environment);
 }
@@ -361,8 +378,11 @@ function drawTrace(candidate, environment) {
       width: size[0] * 236, height: size[1] * 127, rx: 2, class: className,
     }));
   }
-  const destination = telemetry?.world.destination;
-  if (destination) box(destination.position, destination.dimensions, "trace-zone");
+  const destination = candidate.strategy.destination;
+  if (destination) {
+    box(destination.center_xy, destination.zone_half?.map((half) => 2 * half)
+      ?? [2 * destination.tolerance, 2 * destination.tolerance], "trace-zone");
+  }
   if (environment.wall_enabled) box(environment.wall_center_xy, environment.wall_dimensions, "trace-obstacle");
   for (const obstacle of environment.obstacles) {
     if (obstacle.kind === "cylinder") {

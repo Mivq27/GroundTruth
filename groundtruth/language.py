@@ -60,6 +60,8 @@ another route if an obstacle gets in the way during an authorized delivery. Mark
 requests without a quantity and unit ambiguous. Use only the supplied entities or prior objective.
 Canonical examples: "Move blue_box to destination"; "Never touch fragile_object";
 "Avoid all obstacles"; "Maximum height is 17 cm"; "Replan if an obstacle blocks the route".
+Use deliver for spatial placements too: on top of, next to, in front of, behind, between
+two named objects, or at explicit workspace coordinates. Keep both references in the quote.
 """
 
 

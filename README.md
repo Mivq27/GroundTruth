@@ -67,6 +67,15 @@ The planner starts with up to five direct, overhead, and lateral candidates. If 
 
 The extraction model accepts English, Spanish, and French. The verifier grounds phrases against current workspace names and aliases, recovers supported clauses from the original wording when needed, and checks mandatory limits before planning. Give vague height requests a value and unit. “Find another route if something gets in the way” applies to the existing bounded replanning behavior during supported obstacle edits. Execution still requires explicit authorization.
 
+### Placement and stacking
+
+- **Put the blue box on top of the red box.** GroundTruth uses the red box's measured top surface. The gripper releases above that surface, retreats vertically, and the monitor checks that the stack stays supported and settles. The jaws hold the payload by friction in MuJoCo.
+- **Leave it next to Cylinder 1.** This preserves the previous payload and restrictions. GroundTruth tests nearby tabletop placements around the cylinder.
+- **Put it between Wall 2 and Wall 3.** The destination is the tabletop midpoint of the two referenced geometries.
+- **Put the red box at x 0.41, y 0.10.** Coordinates are in meters in the workspace frame. An optional Z describes the settled payload center. Front is negative Y and behind is positive Y, independent of the camera.
+
+For structured requests, `destination` accepts the legacy `"destination"` zone or a placement object such as `{"kind":"on_top","references":["fragile_object"]}` or `{"kind":"position","position":[0.41,0.10]}`. Stacking conflicts with a rule forbidding support contact. Narrow, tilted, unreachable, or unstable supports can be rejected before authorization. The planner supports upright box grasps and flat-top supports. Free-space release and recovery of a box already in a stack are outside the supported workflow.
+
 ### Predictive API
 
 | Endpoint | Purpose |

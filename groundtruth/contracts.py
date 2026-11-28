@@ -4,6 +4,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from .destinations import Placement
 from .planning import DeliveryRequest, PhysicalConstraints
 from .world import SceneObject, WorldState
 
@@ -112,6 +113,14 @@ def available_references(world: WorldState, obstacles: tuple[SceneObject, ...] =
         names.append(world.wall.name)
     refs = {name: (name, *ALIASES[name]) for name in names}
     refs.update({item.id: (item.id, item.name.lower()) for item in obstacles})
+    for kind, aliases in {
+        "box": ("box obstacle", "caja obstáculo", "boîte obstacle"),
+        "wall": ("wall", "mur", "muro"),
+        "cylinder": ("cylinder", "cylindre", "cilindro"),
+    }.items():
+        matches = [item for item in obstacles if item.kind == kind]
+        if len(matches) == 1 and not (kind == "wall" and world.wall is not None):
+            refs[matches[0].id] += aliases
     if any(obj.position[0] < 0 < world.destination.position[0] for obj in world.objects):
         refs["destination"] += ("other side",)
     return refs
@@ -303,7 +312,9 @@ def compile_contract(
 
     if target is None or destination is None:
         raise ContractError("Specify both a target object and a destination for the mission.")
-    if target not in movable or destination not in inventory:
+    destination_present = (set(destination.references) <= inventory.keys()
+                           if isinstance(destination, Placement) else destination in inventory)
+    if target not in movable or not destination_present:
         raise ContractError("The mission objective is no longer available in the workspace.")
     for ref in height_refs:
         if ground(ref, inventory, movable, target) != target:

@@ -1,8 +1,9 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from time import perf_counter
 
 import numpy as np
 
+from .destinations import DestinationError, resolve
 from .execution import MAX_ROLLOUT_SECONDS, Outcome, StrategyRunner
 from .planning import DeliveryRequest, Strategy, candidate_strategies
 from .robot import Vec3
@@ -110,7 +111,11 @@ def predict(
     candidates = []
     deadline = start + (CONTINUATION_BUDGET_S if continuing else INITIAL_BUDGET_S)
     search_start = perf_counter()
-    fast = candidate_strategies(branch, request, continuing=continuing)
+    try:
+        goals = resolve(branch, request.target, request.destination)
+        fast = candidate_strategies(branch, request, continuing=continuing, destination=goals[0])
+    except DestinationError as error:
+        return Plan(source, request, (), None, "invalid_destination", str(error), (perf_counter() - start) * 1000)
     search_ms = (perf_counter() - search_start) * 1000
 
     def rollouts(strategies, *, stop_on_success=False):
@@ -128,9 +133,14 @@ def predict(
     if not fast_only and not any(item.outcome.delivered for item in candidates) and perf_counter() < deadline:
         branch.restore(source)
         search_start = perf_counter()
-        alternatives = candidate_strategies(branch, request, continuing=continuing, generalized=True)
+        alternatives = candidate_strategies(
+            branch, request, continuing=continuing, generalized=True, destination=goals[0],
+        )
+        for index, goal in enumerate(goals[1:], 2):
+            variants = candidate_strategies(branch, request, continuing=continuing, destination=goal)
+            alternatives += tuple(replace(item, name=f"{item.name} · placement {index}") for item in variants)
         search_ms += (perf_counter() - search_start) * 1000
-        rollouts(alternatives, stop_on_success=True)
+        rollouts(alternatives[:8], stop_on_success=True)
 
     valid = [(index, result.outcome) for index, result in enumerate(candidates) if result.outcome.delivered]
     if request.constraints.prefer_shorter:

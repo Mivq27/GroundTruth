@@ -5,6 +5,7 @@ import mujoco
 import numpy as np
 from pydantic import BaseModel, ConfigDict, Field, FiniteFloat
 
+from .destinations import DestinationError, Placement, ResolvedDestination, resolve
 from .robot import Vec3
 from .simulation import MOVABLE_OBJECTS, Simulation, vec3
 from .spatial import visibility_path
@@ -36,7 +37,7 @@ class DeliveryRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     target: Movable = "blue_box"
-    destination: Literal["destination"] = "destination"
+    destination: Literal["destination"] | Placement = "destination"
     constraints: PhysicalConstraints = Field(default_factory=PhysicalConstraints)
 
     def validate_task(self) -> None:
@@ -45,11 +46,19 @@ class DeliveryRequest(BaseModel):
             raise ValueError("Protected displacement limits must be nonnegative.")
         if self.target in self.constraints.avoid_contact or self.target in limits:
             raise ValueError("The delivery target cannot also be a protected object.")
+        if isinstance(self.destination, Placement):
+            if self.target in self.destination.references:
+                raise ValueError("The destination cannot refer to the payload itself.")
+            if self.destination.kind == "on_top" and (
+                self.constraints.avoid_all_obstacles
+                or self.destination.references[0] in self.constraints.avoid_contact
+            ):
+                raise ValueError("Stacking requires touching the support, which this contract forbids.")
 
 
 @dataclass(frozen=True)
 class Stage:
-    name: Literal["approach", "pickup", "grasp", "lift", "transport", "lower", "release"]
+    name: Literal["approach", "pickup", "grasp", "lift", "transport", "lower", "release", "retreat", "settle"]
     position: Vec3 | None = None
 
 
@@ -57,31 +66,42 @@ class Stage:
 class Strategy:
     name: str
     stages: tuple[Stage, ...]
+    destination: ResolvedDestination | None = None
 
 
 def candidate_strategies(
     sim: Simulation, request: DeliveryRequest, *, continuing: bool = False, generalized: bool = False,
+    destination: ResolvedDestination | None = None,
 ) -> tuple[Strategy, ...]:
     model, data = sim.model, sim.data
     payload = model.geom(request.target)
     source = data.geom_xpos[payload.id]
     extent = np.abs(data.geom_xmat[payload.id].reshape(3, 3)) @ payload.size
     tool = data.site_xpos[sim.robot.tool_id]
-    goal = model.site(request.destination).pos
+    destination = destination or resolve(sim, request.target, request.destination)[0]
     min_z, max_z = sim.robot.bounds[2]
     table = model.geom("table")
     surface = table.pos[2] + table.size[2]
     palm = model.geom("palm")
     jaw = model.geom("left_jaw")
+    if not continuing:
+        jaw_travel = model.joint("left_jaw").range[1]
+        jaw_opening = 2 * (model.body("left_jaw").pos[1] - jaw.size[1])
+        if not jaw_opening - 2 * jaw_travel + .003 < 2 * extent[1] < jaw_opening - .004:
+            raise DestinationError("The payload is outside the jaw opening or closing range.")
     # Clear both the transported box and the gripper, including servo tracking margin.
-    pickup_z = max(min_z + .004, float(source[2]) + .003)
+    pickup_z = max(min_z + .004, float(source[2]) + .003,
+                   float(source[2] + extent[2] + .004 - (palm.pos[2] - palm.size[2])))
     offset = source - tool if continuing else np.array((0, 0, source[2] - pickup_z))
     lower_extent = max(extent[2] - offset[2], jaw.size[2])
     lateral_extent = max(extent[1] + abs(offset[1]), palm.size[1])
     axial_extent = max(extent[0] + abs(offset[0]), palm.size[0])
-    lower = float(max(surface + lower_extent + .025, min_z))
+    stacked = destination.support != "table"
+    lower = float(max(destination.surface_z + lower_extent + (.007 if stacked else .025), min_z))
     carry = float(max(lower, tool[2] if continuing else pickup_z + .022))
-    if not continuing:
+    if stacked:
+        carry = max(carry, lower + .026)
+    elif not continuing:
         lower = carry
     names = [name for name in MOVABLE_OBJECTS if name != request.target]
     if sim.config.wall_enabled:
@@ -100,7 +120,7 @@ def candidate_strategies(
 
     # Consider obstacles whose inflated footprints enter the direct XY corridor.
     start_xy = tool[:2] if continuing else source[:2]
-    goal_xy = goal[:2] - offset[:2]
+    goal_xy = np.asarray(destination.center_xy) - offset[:2]
     relevant = [
         (low, high) for low, high in obstacles
         if intersects_segment(
@@ -129,13 +149,17 @@ def candidate_strategies(
         )
         prefix = () if continuing else approach
         first_stage = "transport" if continuing else "lift"
+        release = (
+            Stage("release"),
+            Stage("retreat", (float(goal_xy[0]), float(goal_xy[1]), min(float(max_z), lower + .11))),
+            Stage("settle"),
+        ) if stacked else (Stage("release"),)
         return Strategy(name, prefix + (
             Stage(first_stage, (float(start_xy[0]), float(start_xy[1]), height)),
             *(Stage("transport", point) for point in route),
             Stage("transport", (float(goal_xy[0]), float(goal_xy[1]), height)),
             Stage("lower", (float(goal_xy[0]), float(goal_xy[1]), lower)),
-            Stage("release"),
-        ))
+        ) + release, destination)
 
     if generalized:
         top_extent = float(extent[2] + offset[2])

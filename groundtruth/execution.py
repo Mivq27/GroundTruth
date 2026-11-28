@@ -4,6 +4,7 @@ from math import acos, degrees, dist
 import mujoco
 import numpy as np
 
+from .destinations import resolve
 from .planning import GRIPPER_GEOMS, DeliveryRequest, Strategy
 from .robot import Vec3
 from .simulation import MOVABLE_OBJECTS, Simulation, vec3
@@ -44,7 +45,8 @@ class StrategyRunner:
         self.gripper = {self.model.geom(name).id for name in GRIPPER_GEOMS}
         self.jaws = self.gripper - {self.model.geom("palm").id}
         self.table = self.model.geom("table").id
-        self.goal = self.model.site(request.destination)
+        self.goal = strategy.destination or resolve(sim, request.target, request.destination)[0]
+        self.support = self._support_id()
         self.avoid = self._avoid_ids()
         origins = protected_origins or {}
         self.protected = {
@@ -69,6 +71,7 @@ class StrategyRunner:
         self.peak_force = self.peak_unintended_force = self.peak_tilt = self.peak_height = 0.0
         self.distance = 0.0
         self.no_grip_time = 0.0
+        self.stable_time = 0.0
         self.lifted = protected_origins is not None
         self.result: Outcome | None = None
 
@@ -89,7 +92,7 @@ class StrategyRunner:
     def rebind(self, sim: Simulation) -> None:
         # Scene edits preserve model indices. Refresh the views into the new model.
         self.model, self.data = sim.model, sim.data
-        self.goal = self.model.site(self.request.destination)
+        self.support = self._support_id()
         self.avoid = self._avoid_ids()
 
     def _avoid_ids(self) -> set[int]:
@@ -98,8 +101,13 @@ class StrategyRunner:
             if (index := mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_GEOM, name)) >= 0
         }
 
+    def _support_id(self) -> int:
+        return mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_GEOM, self.goal.support)
+
     def resume(self, strategy: Strategy) -> None:
         self.strategy = strategy
+        self.goal = strategy.destination or self.goal
+        self.support = self._support_id()
         self.stage_index = -1
 
     def observe_hold(self, sim: Simulation) -> None:
@@ -147,9 +155,19 @@ class StrategyRunner:
         elif phase == "release":
             if elapsed >= .55:
                 if not gripped and supported and self._in_destination():
-                    self.finish(sim)
+                    if self.stage_index + 1 == len(self.strategy.stages):
+                        self.finish(sim)
+                    else:
+                        self._next_stage(sim)
                 else:
                     self.finish(sim, "delivery_failed", "The released object did not settle within the destination.")
+        elif phase == "settle":
+            self.stable_time = self.stable_time + sim.timestep if supported and self._in_destination() else 0.
+            if elapsed >= .40:
+                if self.stable_time >= .30:
+                    self.finish(sim)
+                else:
+                    self.finish(sim, "unstable_stack", "The payload or support moved after the gripper retreated.")
         else:
             goal = self.strategy.stages[self.stage_index].position
             setpoint = self.data.ctrl[sim.robot.axis_controls]
@@ -172,7 +190,7 @@ class StrategyRunner:
             self.deadline = self.stage_started + dist(self.previous_position, stage.position) / sim.robot.speed + .8
         elif stage.name == "grasp":
             sim.robot.grasp()
-        else:
+        elif stage.name == "release":
             sim.robot.release()
 
     def _observe(self, sim: Simulation, position: Vec3):
@@ -180,6 +198,7 @@ class StrategyRunner:
         jaws_in_contact = set()
         supported = False
         violation = None
+        support = self.support
         for index, contact in enumerate(self.data.contact):
             a, b = map(int, contact.geom)
             if not (a == self.payload or b == self.payload or a in self.gripper or b in self.gripper
@@ -194,16 +213,26 @@ class StrategyRunner:
             other = b if a == self.payload else a if b == self.payload else None
             is_support = self.table in (a, b) and (other == self.table or a in self.avoid or b in self.avoid)
             allowed = False
-            if other in self.jaws and phase != "approach":
+            if other in self.jaws and phase not in ("approach", "retreat", "settle"):
                 allowed = True
                 if normal > .1:
                     jaws_in_contact.add(other)
             elif is_support:
                 if other == self.table:
-                    supported = normal > .02 or supported
-                    allowed = phase in ("approach", "pickup", "grasp", "release") or (phase == "lift" and not self.lifted)
+                    supported = support == self.table and (normal > .02 or supported)
+                    allowed = (phase in ("approach", "pickup", "grasp")
+                               or (phase == "lift" and not self.lifted)
+                               or (phase == "release" and support == self.table))
                 else:
                     allowed = a not in self.gripper and b not in self.gripper
+            elif other == support and other not in self.avoid and phase in ("lower", "release", "retreat", "settle"):
+                # Only contact on the selected top face near the intended stack center is support.
+                allowed = (
+                    abs(contact.pos[2] - self.goal.surface_z) < .012
+                    and abs(contact.frame[2]) > .85
+                    and dist(self.data.geom_xpos[self.payload][:2], self.goal.center_xy) < .022
+                )
+                supported = supported or (allowed and normal > .02)
 
             if not allowed:
                 pair = tuple(sorted((self.model.geom(a).name, self.model.geom(b).name)))
@@ -238,6 +267,8 @@ class StrategyRunner:
         if self.peak_tilt > self.constraints.max_tilt_deg + 1e-6:
             self.contract_violations.add("tilt_limit")
             violation = violation or ("tilt_limit", "The payload exceeded its tilt limit.")
+        if self.goal.support != "table" and (support < 0 or self.data.geom_xmat[support][8] < .996):
+            violation = violation or ("unstable_support", "The stack support moved or tilted.")
         if any(value < lo - .002 or value > hi + .002 for value, (lo, hi) in zip(position, sim.robot.bounds, strict=True)):
             violation = violation or ("workspace_limits", "The robot exceeded its Cartesian travel limits.")
         return violation, jaws_in_contact == self.jaws, supported
@@ -248,8 +279,16 @@ class StrategyRunner:
         half = np.abs(rotation) @ self.model.geom_size[self.payload]
         velocity = np.zeros(6)
         mujoco.mj_objectVelocity(self.model, self.data, mujoco.mjtObj.mjOBJ_GEOM, self.payload, velocity, 0)
-        return (
-            np.all(np.abs(position[:2] - self.goal.pos[:2]) + half[:2] <= self.goal.size[:2])
-            and np.linalg.norm(velocity[3:]) < .025
-            and np.linalg.norm(velocity[:3]) < .15
+        delta = np.abs(position[:2] - self.goal.center_xy)
+        inside = bool(np.all(delta + half[:2] <= self.goal.zone_half)) if self.goal.zone_half else (
+            np.linalg.norm(delta) <= self.goal.tolerance
         )
+        settled = np.linalg.norm(velocity[3:]) < .025 and np.linalg.norm(velocity[:3]) < .15
+        if self.goal.support == "table":
+            return inside and settled
+        support = self.support
+        if support < 0:
+            return False
+        mujoco.mj_objectVelocity(self.model, self.data, mujoco.mjtObj.mjOBJ_GEOM, support, velocity, 0)
+        return (inside and settled and abs(position[2] - half[2] - self.goal.surface_z) < .012
+                and np.linalg.norm(velocity[3:]) < .015 and np.linalg.norm(velocity[:3]) < .10)

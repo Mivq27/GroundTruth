@@ -16,6 +16,7 @@ from .contracts import (
     normalize_quantity,
     quantity_match,
 )
+from .destinations import Placement
 
 CONNECTORS = FILLER | {"y", "et", "por", "favor", "svp", "s il vous plait", "en", "fait", "au", "final"}
 NEGATIVE = r"\b(?:without|never|avoid|don.t|do not|no|sin|evita|sans|jamais|pas|aucun)\b"
@@ -79,7 +80,7 @@ def similar(token: str, alias: str) -> bool:
 
 
 def has_motion(text: str) -> bool:
-    return has(text, MOTION) or any(
+    return has(text, MOTION) or has(text, r"\b(?:stack|leave|deja|laisse)\b") or any(
         similar(word, verb) for word in text.split() for verb in ("move", "place", "carry", "deliver")
     )
 
@@ -98,6 +99,68 @@ def mentions(text: str, inventory: dict[str, tuple[str, ...]]) -> set[str]:
                 found.add(obj)
                 break
     return found
+
+
+RELATION = re.compile(
+    r"\b(?P<relation>on top of|onto|on|encima de|sobre|sur|"
+    r"next to|beside|al lado de|junto a|a cote de|"
+    r"in front of|delante de|frente a|devant|behind|detras de|derriere|"
+    r"between|entre)\b"
+)
+RELATION_KIND = {
+    **dict.fromkeys(("on top of", "onto", "on", "encima de", "sobre", "sur"), "on_top"),
+    **dict.fromkeys(("next to", "beside", "al lado de", "junto a", "a cote de"), "next_to"),
+    **dict.fromkeys(("in front of", "delante de", "frente a", "devant"), "front_of"),
+    **dict.fromkeys(("behind", "detras de", "derriere"), "behind"),
+    **dict.fromkeys(("between", "entre"), "between"),
+}
+COORDINATE = r"(-?(?:\d+(?:\.\d+)?|\.\d+))"
+COORDINATES = re.compile(
+    rf"\b(?:at|en|a)\s+(?:x\s*[=:]?\s*{COORDINATE}\s*[, ]\s*y\s*[=:]?\s*{COORDINATE}"
+    rf"(?:\s*[, ]\s*z\s*[=:]?\s*{COORDINATE})?|\(\s*{COORDINATE}\s*,\s*{COORDINATE}"
+    rf"(?:\s*,\s*{COORDINATE})?\s*\))(?:\s*m(?:eters?|etros?|etres?)?)?[.!?]*$"
+)
+
+
+def spatial_objective(quote: str, inventory, previous):
+    raw = fold(quote)
+    coordinates = COORDINATES.search(raw)
+    relation = RELATION.search(raw) if coordinates is None else None
+    match = coordinates or relation
+    if not match or not has_motion(raw[:match.start()]):
+        return None
+    prefix, tail = raw[:match.start()], raw[match.end():].strip(" .!?")
+    if (has(re.sub(r"^stack\s+", "", raw), UNSUPPORTED_DETAIL)
+            or has(raw, NEGATIVE) or has(raw, CONTACT) or has(raw, CONDITION) or has(prefix + " " + tail, UPPER)):
+        raise UnsupportedInstruction("Please separate the placement from any additional operations or restrictions.")
+    targets = mentions(prefix, inventory) & {"blue_box", "fragile_object"}
+    if not targets and previous and has(prefix, r"\b(?:it|lo|la|le|deplace-la|deplace-le)\b"):
+        targets = {previous.delivery.target}
+    if len(targets) != 1 or has(prefix, r"\b(?:cylinder|cylindre|cilindro|sphere|esfera)\b"):
+        raise ClarificationRequired("Which movable box should I place?")
+    target = next(iter(targets))
+    if coordinates:
+        return target, Placement(kind="position", position=tuple(float(value) for value in coordinates.groups() if value))
+    kind = RELATION_KIND[relation["relation"]]
+    if kind != "between" and has(tail, r"\b(?:and|or|y|et|ou)\b"):
+        raise ClarificationRequired("Could you state the reference object and any extra rule separately?")
+    count = 2 if kind == "between" else 1
+    references = mentions(tail, inventory) - {"destination"}
+    if has(tail, r"\b(?:cylinder|cylindre|cilindro)\b"):
+        references = {ref for ref in references if any(
+            has(fold(name), r"\b(?:cylinder|cylindre|cilindro)\b") for name in inventory[ref]
+        )}
+    if kind == "between" and has(tail, r"\b(?:two walls|deux murs|dos muros)\b"):
+        references = {key for key, names in inventory.items() if key == "wall"
+                      or (key.startswith("obstacle_") and any(name.startswith("wall ") for name in names))}
+    elif re.search(r"\d", tail) and any(ref.startswith("obstacle_") for ref in references):
+        references.discard("wall")
+    if len(references) != count:
+        raise ClarificationRequired("Which two scene objects should I use?" if count == 2
+                                    else "Which scene object should I use as the reference?")
+    if target in references:
+        raise ContractError("The destination cannot refer to the payload itself.")
+    return target, Placement(kind=kind, references=tuple(sorted(references)))
 
 
 def verify(clause: Clause, inventory, previous) -> Clause:
@@ -210,6 +273,7 @@ def separate_evidence(interpretation: Interpretation) -> list[Clause]:
 def verify_evidence(instruction, interpretation, inventory, previous):
     remaining = clean(instruction)
     normalized = []
+    placement = None
     clauses = separate_evidence(interpretation)
     for clause in clauses:
         quote = clean(clause.quote).strip(" .!?;,")
@@ -226,19 +290,39 @@ def verify_evidence(instruction, interpretation, inventory, previous):
                 raise ContractError("I couldn't match a rule to your wording. Could you state each restriction separately?")
             clause = clause.model_copy(update={"quote": instruction})
             remaining = ""
-        normalized.append(verify(clause, inventory, previous))
+        objective = spatial_objective(clause.quote, inventory, previous) if clause.kind in {
+            "deliver", "unsupported", "ambiguous",
+        } else None
+        if objective:
+            if placement is not None or any(item.kind == "deliver" for item in normalized):
+                raise ContractError("Give one placement objective per mission.")
+            target, placement = objective
+            normalized.append(Clause(kind="deliver", quote=f"move {target} to destination"))
+        else:
+            operation = verify(clause, inventory, previous)
+            if placement is not None and operation.kind == "deliver":
+                raise ContractError("Give one placement objective per mission.")
+            normalized.append(operation)
     leftovers = [word for word in re.findall(r"[\w]+", fold(remaining)) if word not in CONNECTORS]
     if leftovers:
         raise ContractError(f"I couldn't verify {' '.join(leftovers)!r}. Could you clarify that part?")
     canonical = ". ".join(clause.quote for clause in normalized)
-    return compile_contract(canonical, Interpretation(clauses=normalized), inventory, previous)
+    contract = compile_contract(canonical, Interpretation(clauses=normalized), inventory, previous)
+    if placement is None:
+        return contract
+    delivery = contract.delivery.model_copy(update={"destination": placement})
+    try:
+        delivery.validate_task()
+    except ValueError as error:
+        raise ContractError(str(error)) from error
+    return contract.model_copy(update={"delivery": delivery})
 
 
 def recover_evidence(instruction: str) -> Interpretation | None:
     """Recover only fully identifiable source clauses when an extraction quote is corrupted."""
     parts = re.split(
         r"[.!?;](?=\s+[a-zà-ÿ])\s+|\s+(?=(?:without|sin|sans)\b)|"
-        r"\s+(?:and|y|et)\s+(?=(?:do not|don't|never|no|ne)\b)",
+        r"(?:\s+(?:and|y|et)\s+|,\s*)(?=(?:do not|don't|never|no|ne|keep|limit|set|max(?:imum)?)\b)",
         clean(instruction),
     )
     clauses = []

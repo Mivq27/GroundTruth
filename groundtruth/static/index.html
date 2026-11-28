@@ -11,8 +11,8 @@
 <body class="demo-mode">
   <header class="topbar">
     <a class="brand" href="/" aria-label="GroundTruth Studio home">
-      <span class="brand-mark" aria-hidden="true"><i></i></span>
-      <span>GroundTruth <span class="brand-suffix">/ Studio</span></span>
+      <svg class="brand-mark" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 11V3h10M21 13v8H11M7 17V7h10M17 7v10H7" fill="none" stroke="currentColor" stroke-width="1.5"/><circle cx="12" cy="12" r="1.5" fill="currentColor"/></svg>
+      <span>GroundTruth</span><span class="brand-suffix">Studio</span>
     </a>
     <div class="system-status" aria-label="System status">
       <span class="status-pair"><span>Local AI</span><strong id="language-status" class="status neutral">Checking</strong></span>
@@ -23,13 +23,6 @@
   </header>
 
   <main class="studio">
-    <section class="masthead" aria-labelledby="studio-title">
-      <div>
-        <h1 id="studio-title">Predictive robotics workspace</h1>
-        <p class="studio-subtitle">The Predictive Intelligence Layer for Physical AI</p>
-      </div>
-    </section>
-
     <div class="studio-grid">
       <div class="column command-column">
         <section class="panel mission-panel" aria-labelledby="mission-title">
@@ -51,7 +44,6 @@
                 </select>
                 <button id="load-preset" class="button" type="button" title="Reset the workspace and load the scenario" disabled>Load</button>
               </div>
-              <p class="muted small">Loading a scenario resets the workspace.</p>
             </div>
             <p id="mission-feedback" class="feedback" role="status"></p>
             <div class="authorization">
@@ -62,45 +54,6 @@
           </div>
         </section>
 
-        <details class="panel disclosure" data-review>
-          <summary>Physical Contract <span id="revision" class="mono muted"></span></summary>
-          <div class="panel-body" id="contract">
-            <p class="empty">Interpret an instruction to review the objective, constraints, and preferences.</p>
-          </div>
-        </details>
-
-        <details class="panel disclosure">
-          <summary>Advanced controls</summary>
-          <div class="panel-body">
-            <form id="manual-form">
-              <fieldset id="manual-controls" disabled>
-                <legend>Manual tool position in meters</legend>
-                <div class="number-grid three">
-                  <label>X<input name="x" type="number" step="any" value="-0.45" min="-0.62" max="0.62" required></label>
-                  <label>Y<input name="y" type="number" step="any" value="0" min="-0.4" max="0.4" required></label>
-                  <label>Z<input name="z" type="number" step="any" value="0.34" min="0.035" max="0.49" required></label>
-                </div>
-                <button class="button full" type="submit">Move to target</button>
-                <div class="number-grid two">
-                  <button class="button" type="button" data-manual="grasp">Grasp</button>
-                  <button class="button" type="button" data-manual="release">Release</button>
-                </div>
-              </fieldset>
-            </form>
-            <form id="structured-form">
-              <fieldset id="structured-controls" disabled>
-                <legend>Structured prediction</legend>
-                <div class="number-grid two">
-                  <label>Payload<select name="target"><option value="blue_box">Blue box</option><option value="fragile_object">Red object</option></select></label>
-                  <label>Destination<select name="destination"><option value="destination">Green zone</option></select></label>
-                </div>
-                <label>Max height in meters<input name="height" type="number" min="0" step="any" placeholder="Optional"></label>
-                <button class="button full" type="submit">Predict structured delivery</button>
-              </fieldset>
-            </form>
-            <p id="manual-feedback" class="feedback" role="status"></p>
-          </div>
-        </details>
       </div>
 
       <div class="column workspace-column">
@@ -109,11 +62,7 @@
             <div class="head-inline"><h2 id="workspace-title">Physical workspace</h2><span class="engine-label">MuJoCo</span></div>
             <output id="sim-time" class="mono muted">—</output>
           </div>
-          <div id="viewport" class="stream" tabindex="0" aria-label="Interactive simulation viewport">
-            <img id="video" src="/video.mjpg" alt="Live MuJoCo view of the Cartesian gantry and workbench">
-            <p id="stream-overlay" class="stream-overlay" role="status">Connecting to simulation…</p>
-          </div>
-          <div class="workspace-footer">
+          <div class="viewport-toolbar">
             <div class="editor-toolbar control-row" role="group" aria-label="Scene editing tools">
               <button class="button" type="button" data-tool="select" aria-pressed="true">Select</button>
               <button class="button" type="button" data-tool="move" aria-pressed="false" disabled>Move</button>
@@ -123,6 +72,12 @@
               <select id="view-select" aria-label="Camera view"><option value="isometric">Perspective</option><option value="top">Top</option><option value="front">Front</option><option value="follow">Follow robot</option><option value="free" disabled>Free view</option></select>
               <button id="reset-view" class="button" type="button" title="Reset camera (Home)">Reset view</button>
             </div>
+          </div>
+          <div id="viewport" class="stream" tabindex="0" aria-label="Interactive simulation viewport">
+            <img id="video" src="/video.mjpg" alt="Live MuJoCo view of the Cartesian gantry and workbench">
+            <p id="stream-overlay" class="stream-overlay" role="status">Connecting to simulation…</p>
+          </div>
+          <div class="workspace-footer">
             <p id="editor-hint" class="small muted">Right drag to orbit · Middle drag to pan · Scroll to zoom · F to focus</p>
             <p id="camera-feedback" class="feedback" role="status"></p>
             <form id="object-properties" hidden>
@@ -140,7 +95,7 @@
         </section>
 
         <section class="panel judge-controls" aria-labelledby="judge-title">
-          <div class="panel-head"><h2 id="judge-title">Environment quick controls</h2><button id="reset" class="text-button" title="Restore startup geometry and robot state" type="button" disabled>Reset workspace</button></div>
+          <div class="panel-head"><h2 id="judge-title">Environment</h2><button id="reset" class="text-button" title="Restore startup geometry and robot state" type="button" disabled>Reset workspace</button></div>
           <div class="panel-body">
             <div id="quick-environment" class="control-row" role="group" aria-label="Wall and protected object controls">
               <button class="button" type="button" data-environment="toggle">Toggle wall</button>
@@ -218,8 +173,12 @@
 
       <div class="column evidence-column">
         <section class="panel mission-summary" aria-label="Mission status">
-          <div class="panel-head"><h2>Mission status</h2><strong id="mission-state" class="status neutral">Idle</strong></div>
-          <div class="panel-body"><strong id="selected-strategy" hidden></strong><p id="execution-caption" class="muted small">Predict a route to authorize motion.</p></div>
+          <div class="panel-head"><h2>Status</h2><strong id="mission-state" class="status neutral">Idle</strong></div>
+          <div class="panel-body">
+            <strong id="mission-objective" class="mission-objective" hidden></strong>
+            <p id="selected-strategy" class="mono" hidden></p>
+            <p id="execution-caption" class="muted small">No plan selected.</p>
+          </div>
         </section>
         <section class="panel futures-panel" aria-labelledby="futures-title">
           <div class="panel-head"><h2 id="futures-title">Predictive Futures</h2><span id="future-count" class="mono muted"></span></div>
@@ -228,10 +187,53 @@
               <button id="initial-futures" class="button" type="button" aria-pressed="true">Initial</button>
               <button id="adaptive-futures" class="button" type="button" aria-pressed="false">Continuation</button>
             </div>
-            <p id="prediction-summary" class="muted small">Candidate routes appear here after prediction.</p>
-            <ol id="candidates" class="candidates"></ol>
+            <p id="prediction-summary" class="muted small">No prediction yet.</p>
+            <table id="future-table" class="future-table" aria-label="Predictive futures" hidden>
+              <thead><tr><th scope="col">Strategy</th><th scope="col">Result</th><th scope="col">Time</th><th scope="col">Trace</th></tr></thead>
+              <tbody id="candidates"></tbody>
+            </table>
           </div>
         </section>
+        <details class="panel disclosure" data-review>
+          <summary>Physical Contract <span id="revision" class="mono muted"></span></summary>
+          <div class="panel-body" id="contract">
+            <p class="empty">Interpret an instruction to review the objective, constraints, and preferences.</p>
+          </div>
+        </details>
+
+        <details class="panel disclosure">
+          <summary>Advanced controls</summary>
+          <div class="panel-body">
+            <form id="manual-form">
+              <fieldset id="manual-controls" disabled>
+                <legend>Manual tool position in meters</legend>
+                <div class="number-grid three">
+                  <label>X<input name="x" type="number" step="any" value="-0.45" min="-0.62" max="0.62" required></label>
+                  <label>Y<input name="y" type="number" step="any" value="0" min="-0.4" max="0.4" required></label>
+                  <label>Z<input name="z" type="number" step="any" value="0.34" min="0.035" max="0.49" required></label>
+                </div>
+                <button class="button full" type="submit">Move to target</button>
+                <div class="number-grid two">
+                  <button class="button" type="button" data-manual="grasp">Grasp</button>
+                  <button class="button" type="button" data-manual="release">Release</button>
+                </div>
+              </fieldset>
+            </form>
+            <form id="structured-form">
+              <fieldset id="structured-controls" disabled>
+                <legend>Structured prediction</legend>
+                <div class="number-grid two">
+                  <label>Payload<select name="target"><option value="blue_box">Blue box</option><option value="fragile_object">Red object</option></select></label>
+                  <label>Destination<select name="destination"><option value="destination">Green zone</option></select></label>
+                </div>
+                <label>Max height in meters<input name="height" type="number" min="0" step="any" placeholder="Optional"></label>
+                <button class="button full" type="submit">Predict structured delivery</button>
+              </fieldset>
+            </form>
+            <p id="manual-feedback" class="feedback" role="status"></p>
+          </div>
+        </details>
+
         <details class="panel disclosure timeline-panel" data-review>
           <summary>Decision timeline <span class="engine-label">UTC</span></summary>
           <div class="panel-body">
