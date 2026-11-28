@@ -50,6 +50,18 @@ The example is illustrative. Use only words from the final user message in your 
 MODELS = ("qwen3:1.7b", "qwen3:4b")
 MAX_RESPONSE_BYTES = 256_000
 
+SEMANTIC_PROMPT = """
+English, Spanish and French are supported, including typos and indirect references.
+For each clause copy the original quote exactly, then optionally give its meaning in short
+canonical English in normalized. Do not replace quotes with translations. Split at conjunctions
+when they introduce a second objective or restriction. Do not omit any restriction.
+Use avoid_obstacles for blanket avoidance or going around walls. Use replan_if_blocked for finding
+another route if an obstacle gets in the way during an authorized delivery. Mark vague height
+requests without a quantity and unit ambiguous. Use only the supplied entities or prior objective.
+Canonical examples: "Move blue_box to destination"; "Never touch fragile_object";
+"Avoid all obstacles"; "Maximum height is 17 cm"; "Replan if an obstacle blocks the route".
+"""
+
 
 class LanguageError(Exception):
     def __init__(self, code: str, message: str, status: int = 503, inference_ms: float | None = None):
@@ -135,12 +147,12 @@ class OllamaProvider:
         }
         if self.model == "qwen3:1.7b":
             messages = [
-                {"role": "system", "content": COMPACT_PROMPT + "\nWorkspace context: " + json.dumps(context)},
+                {"role": "system", "content": COMPACT_PROMPT + SEMANTIC_PROMPT + "\nWorkspace context: " + json.dumps(context)},
                 {"role": "user", "content": instruction},
             ]
         else:
             messages = [
-                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "system", "content": SYSTEM_PROMPT + SEMANTIC_PROMPT},
                 {"role": "user", "content": json.dumps({**context, "instruction": instruction})},
             ]
         payload = {

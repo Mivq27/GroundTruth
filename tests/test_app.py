@@ -14,6 +14,11 @@ def test_studio_commands_and_telemetry():
         assert "Physical workspace" in client.get("/").text
         assert client.get("/static/studio.js").status_code == 200
         initial = client.get("/api/state").json()
+        assert client.put("/api/camera", json={"view": "top", "zoom": 2}).json() == {"view": "top", "zoom": 2}
+        assert client.put("/api/camera", json={"view": "orbit"}).status_code == 422
+        assert client.put("/api/camera", json={"view": "front", "zoom": 4}).status_code == 422
+        assert client.get("/api/camera").json()["view"] == "top"
+        assert client.get("/api/state").json()["workspace_revision"] == initial["workspace_revision"]
         assert initial["simulation"] == "running"
         wall = initial["world"]["wall"]
         assert wall["position"] == pytest.approx((.1, .05, .085))
@@ -33,11 +38,43 @@ def test_studio_commands_and_telemetry():
 
 
 def create_delivery(client, **constraints):
+    deadline = monotonic() + 3
+    while client.get("/api/state").json()["world"]["time"] < .15:
+        assert monotonic() < deadline, "Physics did not reach the settled starting state."
+        sleep(.01)
     response = client.post("/api/plans", json={
         "target": "blue_box", "destination": "destination", "constraints": constraints,
     })
     assert response.status_code == 201, response.text
     return response.json()
+
+
+def test_scene_editor_creates_and_independently_edits_physical_objects():
+    with TestClient(create_app(WorkspaceConfig(wall_enabled=False))) as client:
+        old = create_delivery(client)
+        created = []
+        for kind, center, dimensions in [
+            ("box", [0, 0], [.10, .18, .20]),
+            ("wall", [.30, .27], [.07, .16, .21]),
+            ("cylinder", [-.25, .29], [.11, .11, .18]),
+        ]:
+            result = client.post("/api/scene/objects", json={
+                "kind": kind, "center_xy": center, "dimensions": dimensions,
+            })
+            assert result.status_code == 201, result.text
+            created.append(result.json())
+        assert len({item["id"] for item in created}) == 3
+        assert client.post(f"/api/plans/{old['id']}/execute").status_code == 409
+        fresh = create_delivery(client)
+        collision = fresh["candidates"][0]["outcome"]
+        assert any(created[0]["id"] in pair for pair in collision["unintended_contacts"])
+        cylinder = created[-1]
+        url = f"/api/scene/objects/{cylinder['id']}"
+        assert client.put(url, json={"center_xy": [-.45, 0], "dimensions": [.11, .11, .18]}).status_code == 422
+        assert client.put(url, json={"center_xy": [-.18, .30], "dimensions": [.14, .14, .21]}).status_code == 200
+        assert client.delete(url).status_code == 204
+        remaining = client.get("/api/state").json()["environment"]["obstacles"]
+        assert {item["id"] for item in remaining} == {item["id"] for item in created[:2]}
 
 
 def test_predict_and_execute_live_delivery_api():

@@ -29,6 +29,14 @@ The two language-selectable policies are stop and notify when no valid route is 
 
 ## Demonstrate adaptation
 
+Studio opens in **Demo mode** with the mission controls, live workspace, and predictive futures in view. Open an individual review panel for contract, telemetry, timeline, or traces. Turn off Demo mode to expand those panels together. **Trace** opens the trajectory for the selected future.
+
+Right-drag the viewport to orbit, middle-drag to pan, and scroll to zoom. Left-click to select a rendered object. Double-click it or press **F** over the focused viewport to frame it. Press **Home** to restore the perspective camera. The view selector also offers **Top**, **Front**, and **Follow robot**. Camera changes apply to the local shared video feed and leave physics and plans intact.
+
+To edit the scene, choose **Box**, **Wall**, or **Cylinder**, click **Add object**, and click a clear area of the tabletop. Select an added object in the viewport to edit its dimensions or delete it. In **Move**, click a tabletop destination or drag the selected object and release there. The edit is applied on release after collision validation. The editor supports eight added tabletop obstacles per scene. **Reset workspace** restores startup geometry, clears added objects, and invalidates existing plans.
+
+**Environment quick controls** still let you show, hide, move, or resize the built-in wall and nudge the red object. Added scene obstacles participate in the same live MuJoCo contacts and bounded predictions as the original wall.
+
 1. Select **C · Dynamic obstacle** under **Demo scenarios** and click **Load**. This restores the startup scene, removes the wall, and fills the instruction with a height cap and red-object contact restriction.
 2. Click **Interpret & Predict** and **Authorize execution** for the direct strategy.
 3. Once the blue box starts traveling horizontally, click **Introduce wall** below the live view. It enables an actual wall at center `(0, 0)` with dimensions `(0.074, 0.38, 0.22)` m. The robot holds the payload while evaluating continuations and takes the +Y detour if validated.
@@ -55,7 +63,9 @@ Open **Advanced controls** for structured prediction with the robot stationary a
 
 **Stop** interrupts autonomous execution and holds the current tool position and jaw command. **Reset** also interrupts execution and restores the whole workspace. Manual commands or meaningful state drift invalidate a saved plan. Run prediction again after changing the workspace.
 
-The planner evaluates up to five geometric candidates, each for at most 20 simulated seconds. It searches direct, overhead and lateral paths with a fixed gripper orientation. A bounded search can exhaust its candidates even when another route exists. Predictions run without video in independent MuJoCo data instances. The same stage controller and monitors run on the live physics thread during execution.
+The planner starts with up to five direct, overhead, and lateral candidates. If none passes, bounded A* searches a visibility graph of the current inflated obstacle footprints at contract-permitted heights. It tries up to six additional routes, including multi-turn routes and alternate clearances. Each route must pass a complete detached MuJoCo rollout. The total prediction budget is 4 seconds for a new delivery and 2.5 seconds for an automatic continuation. The fixed-orientation gripper and conservative cylinder bounds limit the search. A search that finds no valid route can leave other routes unexplored.
+
+The extraction model accepts English, Spanish, and French. The verifier grounds phrases against current workspace names and aliases, recovers supported clauses from the original wording when needed, and checks mandatory limits before planning. Give vague height requests a value and unit. “Find another route if something gets in the way” applies to the existing bounded replanning behavior during supported obstacle edits. Execution still requires explicit authorization.
 
 ### Predictive API
 

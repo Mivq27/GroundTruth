@@ -5,7 +5,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 from .planning import DeliveryRequest, PhysicalConstraints
-from .world import WorldState
+from .world import SceneObject, WorldState
 
 
 class ContractError(ValueError):
@@ -16,6 +16,7 @@ ClauseKind = Literal[
     "deliver", "avoid_contact", "allow_contact", "height", "remove_height",
     "tilt", "restore_default_tilt", "displacement", "remove_displacement",
     "prefer_shortest", "prefer_fastest", "stop_if_no_plan", "fresh_if_stale",
+    "avoid_obstacles", "replan_if_blocked",
     "unknown_object", "ambiguous", "unsupported", "contradictory",
 ]
 
@@ -24,6 +25,7 @@ class Clause(BaseModel):
     model_config = ConfigDict(extra="forbid")
     kind: ClauseKind
     quote: str = Field(min_length=1, max_length=1000)
+    normalized: str | None = Field(default=None, max_length=180)
 
 
 class Interpretation(BaseModel):
@@ -35,6 +37,7 @@ class ConditionalRules(BaseModel):
     model_config = ConfigDict(frozen=True)
     on_no_valid_strategy: Literal["stop_and_notify"] = "stop_and_notify"
     on_stale_plan: Literal["require_fresh_prediction"] = "require_fresh_prediction"
+    on_obstacle_change: Literal["bounded_replan"] = "bounded_replan"
 
 
 class PhysicalContract(BaseModel):
@@ -44,10 +47,11 @@ class PhysicalContract(BaseModel):
 
 
 ALIASES = {
-    "blue_box": ("blue box", "blue object"),
-    "fragile_object": ("red object", "red box", "fragile object", "fragile box"),
-    "destination": ("green area", "green zone", "green destination", "destination zone", "destination"),
-    "wall": ("wall", "barrier", "obstacle"),
+    "blue_box": ("blue box", "blue object", "blue thing", "caja azul", "boîte bleue", "bleu", "azul", "blue"),
+    "fragile_object": ("red object", "red box", "fragile object", "fragile box", "caja roja", "roja", "boîte rouge", "rouge", "red"),
+    "destination": ("green area", "green zone", "green square", "green destination", "destination zone",
+                    "destination", "zona verde", "zone verte", "vert", "verde", "green"),
+    "wall": ("wall", "barrier", "obstacle", "walls", "muros", "murs"),
 }
 ISSUES = {
     "unknown_object": "This references an object or destination unavailable in the workspace",
@@ -97,14 +101,20 @@ PATTERNS = {
     "stop_if_no_plan": r"(?:if no valid (?:strategy|plan|route|path) (?:is found|exists),? (?:stop and (?:notify|tell|alert)(?: me)?)|"
                        r"stop and (?:notify|tell|alert)(?: me)? if no valid (?:strategy|plan|route|path) (?:is found|exists))",
     "fresh_if_stale": r"if the (?:workspace|world|environment) changes before execution,? (?:require|request|ask for) (?:a )?(?:fresh|new) prediction",
+    "avoid_obstacles": r"avoid all obstacles",
+    "replan_if_blocked": r"replan if an obstacle blocks the route",
 }
 
 
-def available_references(world: WorldState) -> dict[str, tuple[str, ...]]:
+def available_references(world: WorldState, obstacles: tuple[SceneObject, ...] = ()) -> dict[str, tuple[str, ...]]:
     names = [obj.name for obj in world.objects] + [world.destination.name]
     if world.wall is not None:
         names.append(world.wall.name)
-    return {name: (name, *ALIASES[name]) for name in names}
+    refs = {name: (name, *ALIASES[name]) for name in names}
+    refs.update({item.id: (item.id, item.name.lower()) for item in obstacles})
+    if any(obj.position[0] < 0 < world.destination.position[0] for obj in world.objects):
+        refs["destination"] += ("other side",)
+    return refs
 
 
 def normalize_quantity(value: str, unit: str, angular: bool = False) -> float:
@@ -235,7 +245,7 @@ def compile_contract(
             }
             ref = re.fullmatch(patterns[kind], quote)
             if ref:
-                allowed = movable if kind == "remove_displacement" else movable | {"wall"}
+                allowed = movable if kind == "remove_displacement" else set(inventory) - {"destination"}
                 obj = ground(ref["object"], inventory, allowed)
                 if kind == "remove_displacement":
                     record("protected_displacement_m", None, obj)
@@ -266,6 +276,8 @@ def compile_contract(
                 record("max_tilt_deg", PhysicalConstraints().max_tilt_deg)
             elif kind in {"prefer_shortest", "prefer_fastest"}:
                 record("prefer_shorter", "yes" if kind == "prefer_shortest" else "no")
+            elif kind == "avoid_obstacles":
+                record("avoid_all_obstacles", True)
             continue
 
         raise ContractError(f"Could not verify the meaning of {quote!r}. Rephrase it as a supported rule.")

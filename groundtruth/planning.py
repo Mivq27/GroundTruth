@@ -1,20 +1,24 @@
 from dataclasses import dataclass
-from typing import Literal
+from typing import Annotated, Literal
 
+import mujoco
 import numpy as np
 from pydantic import BaseModel, ConfigDict, Field, FiniteFloat
 
 from .robot import Vec3
 from .simulation import MOVABLE_OBJECTS, Simulation, vec3
+from .spatial import visibility_path
 
 GRIPPER_GEOMS = ("palm", "left_jaw", "right_jaw")
 Movable = Literal["blue_box", "fragile_object"]
+ContactTarget = Annotated[str, Field(pattern=r"^(blue_box|fragile_object|wall|obstacle_[a-f0-9]{12})$")]
 
 
 class PhysicalConstraints(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    avoid_contact: tuple[Literal["blue_box", "fragile_object", "wall"], ...] = ()
+    avoid_contact: tuple[ContactTarget, ...] = ()
+    avoid_all_obstacles: bool = False
     max_tilt_deg: FiniteFloat = Field(default=20, ge=0, le=180)
     max_transport_height_m: FiniteFloat | None = Field(default=None, ge=0)
     transport_height_inclusive: bool = True
@@ -56,7 +60,7 @@ class Strategy:
 
 
 def candidate_strategies(
-    sim: Simulation, request: DeliveryRequest, *, continuing: bool = False,
+    sim: Simulation, request: DeliveryRequest, *, continuing: bool = False, generalized: bool = False,
 ) -> tuple[Strategy, ...]:
     model, data = sim.model, sim.data
     payload = model.geom(request.target)
@@ -82,11 +86,15 @@ def candidate_strategies(
     names = [name for name in MOVABLE_OBJECTS if name != request.target]
     if sim.config.wall_enabled:
         names.append("wall")
+    names.extend(obstacle.id for obstacle in sim.config.obstacles)
 
     obstacles = []
     for name in names:
         geom = model.geom(name)
-        half = np.abs(data.geom_xmat[geom.id].reshape(3, 3)) @ geom.size
+        size = geom.size
+        if geom.type[0] == mujoco.mjtGeom.mjGEOM_CYLINDER:
+            size = np.array((size[0], size[0], size[1]))
+        half = np.abs(data.geom_xmat[geom.id].reshape(3, 3)) @ size
         center = data.geom_xpos[geom.id]
         obstacles.append((center - half, center + half))
 
@@ -105,11 +113,16 @@ def candidate_strategies(
     approach_z = float(min(max_z, max(tool[2], pickup_z + .105, overhead)))
     pickup = (*vec3(source)[:2], pickup_z)
 
-    def make(name: str, height: float, route: tuple[Vec3, ...] = (), ingress=0.0) -> Strategy:
+    def make(
+        name: str, height: float, route: tuple[Vec3, ...] = (), ingress=0.0,
+        approach_route: tuple[Vec3, ...] | None = None,
+    ) -> Strategy:
         staging_x = float(np.clip(source[0] + ingress, *sim.robot.bounds[0]))
         approach = (
             Stage("approach", (float(tool[0]), float(tool[1]), approach_z)),
-            Stage("approach", (staging_x, float(source[1]), approach_z)),
+            *(Stage("approach", point) for point in (
+                ((staging_x, float(source[1]), approach_z),) if approach_route is None else approach_route
+            )),
             Stage("approach", (float(source[0]), float(source[1]), approach_z)),
             Stage("pickup", pickup),
             Stage("grasp"),
@@ -123,6 +136,51 @@ def candidate_strategies(
             Stage("lower", (float(goal_xy[0]), float(goal_xy[1]), lower)),
             Stage("release"),
         ))
+
+    if generalized:
+        top_extent = float(extent[2] + offset[2])
+        ceiling = request.constraints.max_transport_height_m
+        upper = float(max_z) if ceiling is None else min(float(max_z), ceiling - top_extent - .004)
+        if carry > upper:
+            return ()
+        approach_route = ()
+        if not continuing:
+            approach_margin = np.array((max(palm.size[0], jaw.size[0]), palm.size[1])) + .017
+            approach_rectangles = [
+                (tuple(low[:2] - approach_margin), tuple(high[:2] + approach_margin))
+                for low, high in obstacles if high[2] + jaw.size[2] + .006 >= approach_z
+            ]
+            approach_line = visibility_path(tuple(tool[:2]), tuple(source[:2]), approach_rectangles,
+                                            sim.robot.bounds[:2])
+            if not approach_line:
+                return ()
+            approach_route = tuple((float(x), float(y), approach_z) for x, y in approach_line[1:-1])
+        heights = {carry}
+        heights.update(float(high[2] + lower_extent + .022) for _, high in obstacles)
+        heights = sorted(height for height in heights if carry <= height <= upper)
+        footprint = np.array((axial_extent, lateral_extent))
+        routes = []
+        seen = set()
+        for margin, bias in ((.017, 0.), (.027, 0.), (.020, -.30), (.020, .30)):
+            for height in heights:
+                rectangles = [
+                    (tuple(low[:2] - footprint - margin), tuple(high[:2] + footprint + margin))
+                    for low, high in obstacles if high[2] + lower_extent + .006 >= height
+                ]
+                line = visibility_path(tuple(start_xy), tuple(goal_xy), rectangles, sim.robot.bounds[:2],
+                                       turn_bias=bias)
+                points = tuple((float(x), float(y), height) for x, y in line[1:-1])
+                # A direct first-height route has already been simulated in the fast stage.
+                if not line or (not points and height == carry):
+                    continue
+                signature = height, points
+                if signature not in seen:
+                    seen.add(signature)
+                    routes.append(make(f"Spatial route {len(routes) + 1}", height, points,
+                                       approach_route=approach_route))
+                    if len(routes) >= 6:
+                        return tuple(routes)
+        return tuple(routes)
 
     strategies = [make("Direct", carry)]
     if relevant:

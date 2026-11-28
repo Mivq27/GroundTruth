@@ -9,6 +9,7 @@ from .robot import Vec3
 from .simulation import Simulation, SimulationState, vec3
 
 CONTINUATION_BUDGET_S = 2.5
+INITIAL_BUDGET_S = 4.0
 TRACE_INTERVAL_STEPS = 35
 
 
@@ -42,6 +43,8 @@ class Plan:
     status: str
     explanation: str | None
     prediction_ms: float
+    search_ms: float = 0.
+    fast_candidate_count: int = 0
 
     @property
     def selected(self) -> CandidateResult | None:
@@ -83,7 +86,8 @@ def evaluate(
 
 
 def predict(
-    source: SimulationState, request: DeliveryRequest, continuation: Continuation | None = None,
+    source: SimulationState, request: DeliveryRequest, continuation: Continuation | None = None, *,
+    fast_only: bool = False,
 ) -> Plan:
     request.validate_task()
     start = perf_counter()
@@ -104,14 +108,29 @@ def predict(
                     "A loaded bilateral grip is required for continuation.", (perf_counter() - start) * 1000)
 
     candidates = []
-    deadline = start + CONTINUATION_BUDGET_S if continuing else None
-    for strategy in candidate_strategies(branch, request, continuing=continuing):
-        branch = Simulation(source.config)
+    deadline = start + (CONTINUATION_BUDGET_S if continuing else INITIAL_BUDGET_S)
+    search_start = perf_counter()
+    fast = candidate_strategies(branch, request, continuing=continuing)
+    search_ms = (perf_counter() - search_start) * 1000
+
+    def rollouts(strategies, *, stop_on_success=False):
+        for strategy in strategies:
+            if perf_counter() >= deadline:
+                break
+            branch.restore(source)
+            result = evaluate(branch, request, strategy, continuation, deadline)
+            candidates.append(result)
+            if result.outcome.reason_code == "prediction_timeout" or (stop_on_success and result.outcome.delivered):
+                break
+
+    rollouts(fast)
+    fast_count = len(candidates)
+    if not fast_only and not any(item.outcome.delivered for item in candidates) and perf_counter() < deadline:
         branch.restore(source)
-        result = evaluate(branch, request, strategy, continuation, deadline)
-        candidates.append(result)
-        if result.outcome.reason_code == "prediction_timeout":
-            break
+        search_start = perf_counter()
+        alternatives = candidate_strategies(branch, request, continuing=continuing, generalized=True)
+        search_ms += (perf_counter() - search_start) * 1000
+        rollouts(alternatives, stop_on_success=True)
 
     valid = [(index, result.outcome) for index, result in enumerate(candidates) if result.outcome.delivered]
     if request.constraints.prefer_shorter:
@@ -119,6 +138,11 @@ def predict(
     else:
         key = lambda entry: (entry[1].duration_s, entry[1].max_tilt_deg, entry[1].travel_distance_m)
     selected = min(valid, key=key)[0] if valid else None
-    status = "ready" if selected is not None else "no_valid_candidate"
-    explanation = None if valid else "All generated strategies were rejected. The search covered a bounded set of routes."
-    return Plan(source, request, tuple(candidates), selected, status, explanation, (perf_counter() - start) * 1000)
+    timed_out = perf_counter() >= deadline
+    status = "ready" if valid else "search_budget_exhausted" if timed_out else "no_valid_candidate"
+    explanation = None
+    if not valid:
+        explanation = ("Planning ran out of time. Try a simpler layout or run prediction again." if timed_out
+                       else "No valid route found. Try moving an obstacle or changing the mission.")
+    return Plan(source, request, tuple(candidates), selected, status, explanation,
+                (perf_counter() - start) * 1000, search_ms, fast_count)

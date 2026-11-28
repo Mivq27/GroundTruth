@@ -2,12 +2,25 @@ from dataclasses import dataclass
 
 from .robot import Vec3
 
+MAX_SCENE_OBJECTS = 8
+
+
+@dataclass(frozen=True)
+class SceneObject:
+    id: str
+    name: str
+    slot: int
+    kind: str
+    center_xy: tuple[float, float]
+    dimensions: Vec3
+
 
 @dataclass(frozen=True)
 class WorkspaceConfig:
     wall_enabled: bool = True
     wall_center_xy: tuple[float, float] = (0.0, 0.0)
     wall_dimensions: Vec3 = (0.074, 0.38, 0.22)
+    obstacles: tuple[SceneObject, ...] = ()
 
 
 DEFAULT_WORKSPACE = WorkspaceConfig()

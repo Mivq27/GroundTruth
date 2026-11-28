@@ -8,6 +8,7 @@ import numpy as np
 from .robot import CartesianRobot, ControllerState, Vec3
 from .world import (
     DEFAULT_WORKSPACE,
+    MAX_SCENE_OBJECTS,
     ContactState,
     ObjectState,
     RobotState,
@@ -58,6 +59,24 @@ def load_model(config: WorkspaceConfig) -> mujoco.MjModel:
         wall.set("contype", "0")
         wall.set("conaffinity", "0")
         wall.set("rgba", "0 0 0 0")
+    obstacles = {obstacle.slot: obstacle for obstacle in config.obstacles}
+    for slot in range(MAX_SCENE_OBJECTS):
+        obstacle = obstacles.get(slot)
+        if obstacle is None:
+            ElementTree.SubElement(world, "geom", {
+                "name": f"unused_obstacle_{slot}", "type": "box", "size": ".01 .01 .01",
+                "contype": "0", "conaffinity": "0", "rgba": "0 0 0 0", "pos": "0 0 -2",
+            })
+            continue
+        length, width, height = obstacle.dimensions
+        x, y = obstacle.center_xy
+        cylinder = obstacle.kind == "cylinder"
+        ElementTree.SubElement(world, "geom", {
+            "name": obstacle.id, "type": "cylinder" if cylinder else "box",
+            "size": f"{length / 2} {height / 2}" if cylinder else f"{length / 2} {width / 2} {height / 2}",
+            "pos": f"{x} {y} {height / 2}",
+            "rgba": {"box": ".41 .58 .70 1", "wall": ".85 .52 .22 1", "cylinder": ".54 .43 .73 1"}[obstacle.kind],
+        })
     return mujoco.MjModel.from_xml_string(ElementTree.tostring(scene.getroot(), encoding="unicode"))
 
 

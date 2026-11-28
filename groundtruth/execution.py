@@ -45,9 +45,7 @@ class StrategyRunner:
         self.jaws = self.gripper - {self.model.geom("palm").id}
         self.table = self.model.geom("table").id
         self.goal = self.model.site(request.destination)
-        self.avoid = {
-            self.model.geom(name).id for name in self.constraints.avoid_contact
-        }
+        self.avoid = self._avoid_ids()
         origins = protected_origins or {}
         self.protected = {
             self.model.geom(name).id: (
@@ -92,6 +90,13 @@ class StrategyRunner:
         # Scene edits preserve model indices. Refresh the views into the new model.
         self.model, self.data = sim.model, sim.data
         self.goal = self.model.site(self.request.destination)
+        self.avoid = self._avoid_ids()
+
+    def _avoid_ids(self) -> set[int]:
+        return {
+            index for name in self.constraints.avoid_contact
+            if (index := mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_GEOM, name)) >= 0
+        }
 
     def resume(self, strategy: Strategy) -> None:
         self.strategy = strategy
@@ -204,7 +209,8 @@ class StrategyRunner:
                 pair = tuple(sorted((self.model.geom(a).name, self.model.geom(b).name)))
                 self.contacts.add(pair)
                 self.peak_unintended_force = max(self.peak_unintended_force, magnitude)
-                code = "forbidden_contact" if a in self.avoid or b in self.avoid else "collision"
+                forbidden = a in self.avoid or b in self.avoid or self.constraints.avoid_all_obstacles
+                code = "forbidden_contact" if forbidden else "collision"
                 if code == "forbidden_contact":
                     self.contract_violations.add(code)
                 violation = (code, f"{pair[0]} contacted {pair[1]} during {phase}.")

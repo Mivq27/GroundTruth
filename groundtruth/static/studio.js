@@ -42,6 +42,17 @@ let timelineKey = "";
 let worldTime = null;
 let videoRetry = null;
 let continuationKey = "";
+let camera = { view: "isometric", zoom: 0 };
+let cameraBusy = false;
+const viewport = byId("viewport");
+const properties = byId("object-properties");
+let sceneTool = "select";
+let selectedObject = null;
+let propertyKey = "";
+let pointer = null;
+let cameraDelta = null;
+let movingCamera = false;
+let previousClick = null;
 
 function make(tag, text, className) {
   const node = document.createElement(tag);
@@ -53,6 +64,21 @@ const label = (id) => objectLabels[id] ?? id?.replaceAll("_", " ");
 function explain(reason) {
   const text = reason.replace(/\b(blue_box|fragile_object|palm|left_jaw|right_jaw)\b/g, (id) => label(id).toLowerCase());
   return text[0].toUpperCase() + text.slice(1);
+}
+function contactLabel(id, environment) {
+  return environment?.obstacles.find((object) => object.id === id)?.name ?? label(id);
+}
+
+function predictedReason(outcome, environment) {
+  if (outcome.reason_code === "prediction_timeout") return "This route ran out of validation time.";
+  const pairs = outcome.unintended_contacts;
+  if (pairs.length) {
+    const names = pairs.flat();
+    const obstacle = names.find((name) => environment?.obstacles.some((object) => object.id === name))
+      ?? names.find((name) => ["wall", "fragile_object"].includes(name));
+    if (obstacle) return `The robot or payload would hit ${contactLabel(obstacle, environment)} on this route.`;
+  }
+  return explain(outcome.reason ?? "The strategy did not complete.");
 }
 const duration = (ms) => ms == null ? "—" : ms >= 1000 ? `${(ms / 1000).toFixed(2)} s` : `${ms.toFixed(0)} ms`;
 const coords = (values) => values.map((value) => value.toFixed(3)).join(", ");
@@ -117,9 +143,22 @@ function setControls() {
   byId("manual-controls").disabled = !editable;
   byId("wall-controls").disabled = !environmentEditable;
   byId("red-controls").disabled = !environmentEditable;
-  byId("introduce-wall").disabled = !environmentEditable || operation()?.state !== "running"
-    || operation()?.phase !== "transport" || telemetry?.world.robot.gripping !== "blue_box";
-  byId("adaptive-control").hidden = activePreset !== "adaptive" || telemetry?.environment.wall_enabled !== false;
+  const wallEnabled = telemetry?.environment.wall_enabled;
+  for (const button of document.querySelectorAll("[data-environment]")) {
+    const action = button.dataset.environment;
+    button.disabled = !environmentEditable || (["wall-left", "wall-right", "wider", "narrower"].includes(action) && !wallEnabled);
+    if (action === "toggle") {
+      button.textContent = wallEnabled ? "Hide wall" : "Show wall";
+      button.setAttribute("aria-pressed", String(Boolean(wallEnabled)));
+    }
+  }
+  const transporting = operation()?.state === "running" && operation()?.phase === "transport" && telemetry?.world.robot.gripping;
+  byId("introduce-wall").disabled = !environmentEditable || wallEnabled !== false || !transporting;
+  byId("obstacle-hint").textContent = wallEnabled === false
+    ? transporting ? "Introduce the wall now to test replanning." : "With the wall hidden, introduce it during transport."
+    : "";
+  renderCamera();
+  renderEditor(environmentEditable);
   byId("reset").disabled = !running() || Boolean(busy) || environmentBusy || manualBusy || stopPending;
   byId("emergency-stop").disabled = !running() || stopPending;
 }
@@ -137,14 +176,20 @@ function renderState() {
   badge("mission-state", ...display);
 
   const selected = initialPlan?.candidates[initialPlan.selected_index];
-  let caption = "A validated future is required before motion.";
-  if (actual?.outcome?.reason) caption = explain(actual.outcome.reason);
+  const strategy = active?.strategy ?? selected?.strategy.name;
+  byId("selected-strategy").hidden = !strategy;
+  byId("selected-strategy").textContent = strategy ? `Selected route · ${strategy}` : "";
+  let caption = "Predict a route to authorize motion.";
+  if (actual?.outcome?.unintended_contacts.length) {
+    caption = `Live contact: ${actual.outcome.unintended_contacts[0]
+      .map((id) => contactLabel(id, telemetry.environment)).join(" ↔ ")}.`;
+  } else if (actual?.outcome?.reason) caption = explain(actual.outcome.reason);
   else if (actual?.state === "completed") caption = "Payload settled in the destination.";
   else if (actual?.state === "paused") caption = "Holding the payload while the tool settles.";
   else if (actual?.state === "replanning") caption = "Simulating continuations against the same contract.";
-  else if (actual?.state === "running") caption = `${actual.strategy} · ${actual.phase}`;
+  else if (actual?.state === "running") caption = `Executing · ${actual.phase}`;
   else if (initialPlan && !validPlan() && selected) caption = "Workspace changed. Predict the current contract again.";
-  else if (selected) caption = `${selected.strategy.name} selected. Motion awaits authorization.`;
+  else if (selected) caption = "Motion awaits authorization.";
   else if (initialPlan) caption = "Execution authorization is unavailable.";
   byId("execution-caption").textContent = caption;
   setControls();
@@ -195,7 +240,8 @@ function showContract() {
     ["Height ceiling", controls.max_transport_height_m == null ? "No added limit"
       : `${controls.transport_height_inclusive ? "≤" : "<"} ${+(controls.max_transport_height_m * 100).toFixed(3)} cm`],
     ["Maximum tilt", `${controls.max_tilt_deg}°`],
-    ["Forbidden contacts", controls.avoid_contact.map(label).join(", ") || "Default collision checks"],
+    ["Forbidden contacts", controls.avoid_all_obstacles ? "All obstacles"
+      : controls.avoid_contact.map(label).join(", ") || "Default collision checks"],
     ["Protected displacement", Object.entries(controls.protected_displacement_m)
       .map(([name, limit]) => `${label(name)} ≤ ${limit * 1000} mm`).join(", ") || "Default 10 mm"],
   ]));
@@ -204,7 +250,8 @@ function showContract() {
   const policyList = make("ul", null, "policy-list");
   policyList.append(make("li", controls.prefer_shorter ? "Prefer the shortest valid route." : "Prefer the fastest valid route."),
     make("li", "Stop and notify if no valid route exists."),
-    make("li", "Require a fresh prediction if the workspace changes before execution."));
+    make("li", "Require a fresh prediction if the workspace changes before execution."),
+    make("li", "Try a new route after an obstacle is added during supported transport."));
   policies.append(policyList);
   pane.replaceChildren(title, constraints, policies);
 }
@@ -236,7 +283,7 @@ function showFutures() {
     heading.append(make("strong", strategy.name),
       make("span", chosen ? "Selected · Accepted" : accepted ? "Accepted" : "Rejected", `status ${accepted ? "good" : "bad"}`));
     const collisions = outcome.unintended_contacts
-      .map((pair) => pair.map(label).join(" ↔ ")).join(", ");
+      .map((pair) => pair.map((id) => contactLabel(id, shown.environment)).join(" ↔ ")).join(", ");
     const foot = make("div", null, "candidate-foot");
     const inspect = make("button", "Trace", "text-button");
     inspect.type = "button";
@@ -246,6 +293,8 @@ function showFutures() {
       selectedCandidate = index;
       for (const other of candidates.querySelectorAll("button[aria-pressed]")) other.setAttribute("aria-pressed", String(other === inspect));
       drawTrace(candidate, shown.environment);
+      byId("trace-panel").open = true;
+      byId("trace-panel").scrollIntoView({ block: "nearest" });
     });
     foot.append(make("span", `${duration(milliseconds)} · ${(outcome.max_transport_height_m * 100).toFixed(1)} cm peak · ${outcome.max_tilt_deg.toFixed(1)}° tilt`), inspect);
     const detail = make("details");
@@ -257,9 +306,10 @@ function showFutures() {
       ["Protected displacement", Object.entries(outcome.protected_displacement_m)
         .map(([name, meters]) => `${label(name)} ${(meters * 1000).toFixed(2)} mm`).join(", ") || "—"],
       ["Violated rules", outcome.contract_violations.map(label).join(", ") || "None"],
+      ["Diagnostic", outcome.reason ?? "Completed"],
     ]));
     card.append(heading);
-    if (!accepted) card.append(make("p", explain(outcome.reason ?? "The strategy did not complete."), "reason failure"));
+    if (!accepted) card.append(make("p", predictedReason(outcome, shown.environment), "reason failure"));
     card.append(make("p", `Predicted collisions: ${collisions || "none"}`, "reason"), foot, detail);
     return card;
   }));
@@ -282,7 +332,7 @@ function drawTrace(candidate, environment) {
   byId("trace-caption").textContent = `${candidate.strategy.name} · ${trajectory.length} samples`
     + (failed ? " · trace ends at the failed check" : " · simulated pickup or continuation through release");
   legend.firstElementChild.classList.toggle("rejected-trace", failed);
-  legend.lastElementChild.hidden = !environment.wall_enabled;
+  legend.lastElementChild.hidden = !environment.wall_enabled && !environment.obstacles.length;
   const x = (value) => 220 + value * 236;
   const y = (value) => 88 - value * 127;
   function item(tag, attributes, content) {
@@ -314,6 +364,16 @@ function drawTrace(candidate, environment) {
   const destination = telemetry?.world.destination;
   if (destination) box(destination.position, destination.dimensions, "trace-zone");
   if (environment.wall_enabled) box(environment.wall_center_xy, environment.wall_dimensions, "trace-obstacle");
+  for (const obstacle of environment.obstacles) {
+    if (obstacle.kind === "cylinder") {
+      chart.push(item("ellipse", {
+        cx: x(obstacle.center_xy[0]), cy: y(obstacle.center_xy[1]),
+        rx: obstacle.dimensions[0] * 118, ry: obstacle.dimensions[1] * 63.5, class: "trace-obstacle",
+      }));
+    } else {
+      box(obstacle.center_xy, obstacle.dimensions, "trace-obstacle");
+    }
+  }
   for (const [part, className] of [["tool", "trace-tool-line"], ["payload", `trace-payload-line${failed ? " failed" : ""}`]]) {
     chart.push(item("polyline", {
       points: trajectory.map((sample) => `${x(sample[part][0]).toFixed(1)},${y(sample[part][1]).toFixed(1)}`).join(" "),
@@ -594,6 +654,243 @@ async function editEnvironment(body) {
 }
 
 byId("introduce-wall").addEventListener("click", () => editEnvironment(wallPlacement(true)));
+byId("quick-environment").addEventListener("click", (event) => {
+  const button = event.target.closest("[data-environment]");
+  if (!button || button.disabled || !telemetry) return;
+  const action = button.dataset.environment;
+  const { environment, world } = telemetry;
+  if (action.startsWith("red-")) {
+    const [x, y] = world.objects.find((object) => object.name === "fragile_object").position;
+    editEnvironment({ red_center_xy: [+(x + (action === "red-left" ? -.08 : .08)).toFixed(3), +y.toFixed(3)] });
+    return;
+  }
+  const center = [...environment.wall_center_xy];
+  const dimensions = [...environment.wall_dimensions];
+  if (action === "wall-left" || action === "wall-right") {
+    center[0] = +(center[0] + (action === "wall-left" ? -.08 : .08)).toFixed(3);
+  }
+  if (action === "wider" || action === "narrower") {
+    dimensions[1] = Math.max(.06, +(dimensions[1] + (action === "narrower" ? -.12 : .12)).toFixed(3));
+  }
+  editEnvironment({ wall: {
+    enabled: action === "toggle" ? !environment.wall_enabled : environment.wall_enabled,
+    center_xy: center, dimensions,
+  } });
+});
+
+function renderCamera() {
+  byId("view-select").disabled = !connected || cameraBusy;
+  byId("view-select").value = camera.view;
+  byId("reset-view").disabled = !connected || cameraBusy;
+}
+
+async function changeCamera(action) {
+  const next = { ...camera };
+  if (action === "reset") Object.assign(next, { view: "isometric", zoom: 0 });
+  else Object.assign(next, { view: action, zoom: 0 });
+  cameraBusy = true;
+  renderCamera();
+  try {
+    camera = await api("/api/camera", "PUT", next);
+    feedback("camera-feedback");
+  } catch (error) {
+    feedback("camera-feedback", error.message, "bad");
+  } finally {
+    cameraBusy = false;
+    renderCamera();
+  }
+}
+
+byId("view-select").addEventListener("change", (event) => changeCamera(event.currentTarget.value));
+byId("reset-view").addEventListener("click", () => changeCamera("reset"));
+
+function editedObject() {
+  return telemetry?.environment.obstacles.find((object) => object.id === selectedObject);
+}
+
+function renderEditor(editable) {
+  const object = editedObject();
+  properties.hidden = !object;
+  byId("delete-object").disabled = !editable || !object;
+  byId("object-kind").disabled = !editable;
+  byId("object-name").textContent = object?.name ?? "";
+  const key = JSON.stringify(object);
+  if (object && key !== propertyKey) {
+    const [x, y] = object.center_xy;
+    const [length, width, height] = object.dimensions;
+    for (const [field, value] of Object.entries({ x, y, length, width, height })) {
+      properties.elements.namedItem(field).value = value;
+    }
+    byId("object-width-label").hidden = object.kind === "cylinder";
+    byId("object-length-label").textContent = object.kind === "cylinder" ? "Diameter" : "Length";
+  }
+  propertyKey = key;
+  for (const input of properties.elements) input.disabled = !editable;
+  for (const tool of document.querySelectorAll("[data-tool]")) {
+    tool.disabled = tool.dataset.tool !== "select" && (!editable || (tool.dataset.tool === "move" && !object));
+    tool.setAttribute("aria-pressed", String(tool.dataset.tool === sceneTool));
+  }
+  byId("editor-hint").textContent = sceneTool === "add"
+    ? "Click a clear tabletop area to place the object."
+    : sceneTool === "move" && object ? `Drag ${object.name} or click a clear tabletop destination.`
+    : `${selectedObject ? `${object?.name ?? label(selectedObject)} selected · ` : ""}Right drag: orbit · Middle drag: pan · Wheel: zoom · F: focus · Home: reset`;
+}
+
+function imagePoint(event) {
+  const rect = video.getBoundingClientRect();
+  if (!video.naturalWidth || !rect.width || !rect.height) return null;
+  const scale = Math.min(rect.width / video.naturalWidth, rect.height / video.naturalHeight);
+  const width = video.naturalWidth * scale;
+  const height = video.naturalHeight * scale;
+  const x = (event.clientX - rect.left - (rect.width - width) / 2) / width;
+  const y = (event.clientY - rect.top - (rect.height - height) / 2) / height;
+  return x >= 0 && x <= 1 && y >= 0 && y <= 1 ? { x, y } : null;
+}
+
+async function queueCamera(action, dx, dy) {
+  if (cameraBusy || !connected) return;
+  if (cameraDelta?.action === action) {
+    cameraDelta.dx += dx;
+    cameraDelta.dy += dy;
+  } else cameraDelta = { action, dx, dy };
+  if (movingCamera) return;
+  movingCamera = true;
+  try {
+    while (cameraDelta && !cameraBusy) {
+      const next = cameraDelta;
+      cameraDelta = null;
+      next.dx = Math.max(-1, Math.min(1, next.dx));
+      next.dy = Math.max(-1, Math.min(1, next.dy));
+      await api("/api/viewport", "POST", next);
+      camera.view = "free";
+      renderCamera();
+    }
+  } catch (error) {
+    feedback("camera-feedback", error.message, "bad");
+  } finally {
+    movingCamera = false;
+  }
+}
+
+async function sceneRequest(method, path, body) {
+  if (environmentBusy) return;
+  environmentBusy = true;
+  setControls();
+  try {
+    const result = await api(path, method, body);
+    selectedObject = result?.id ?? null;
+    sceneTool = "select";
+    showTelemetry(await api("/api/state"));
+    feedback("camera-feedback");
+  } catch (error) {
+    feedback("camera-feedback", error.message, "bad");
+  } finally {
+    environmentBusy = false;
+    renderState();
+  }
+}
+
+async function viewportClick(event, focus = false) {
+  const point = imagePoint(event);
+  if (!point || environmentBusy) return;
+  try {
+    if (sceneTool === "select" || focus) {
+      const result = await api("/api/viewport", "POST", { action: focus ? "pick_focus" : "pick", ...point });
+      selectedObject = result.id;
+      if (focus && selectedObject) camera.view = "free";
+      setControls();
+      return;
+    }
+    const control = document.querySelector(`[data-tool="${sceneTool}"]`);
+    if (control.disabled) return;
+    const result = await api("/api/viewport", "POST", { action: "drop", ...point });
+    const center_xy = result.position.slice(0, 2).map((value) => +value.toFixed(3));
+    const object = editedObject();
+    if (sceneTool === "move" && object) {
+      await sceneRequest("PUT", `/api/scene/objects/${object.id}`, { center_xy, dimensions: object.dimensions });
+    } else if (sceneTool === "add") {
+      const kind = byId("object-kind").value;
+      const dimensions = { box: [.12, .12, .12], wall: [.06, .25, .18], cylinder: [.12, .12, .16] }[kind];
+      await sceneRequest("POST", "/api/scene/objects", { kind, center_xy, dimensions });
+    }
+  } catch (error) {
+    feedback("camera-feedback", error.message, "bad");
+  }
+}
+
+for (const button of document.querySelectorAll("[data-tool]")) {
+  button.addEventListener("click", () => { sceneTool = button.dataset.tool; setControls(); });
+}
+byId("delete-object").addEventListener("click", () => {
+  if (editedObject()) sceneRequest("DELETE", `/api/scene/objects/${selectedObject}`);
+});
+properties.addEventListener("submit", (event) => {
+  event.preventDefault();
+  const object = editedObject();
+  if (!object) return;
+  const data = new FormData(properties);
+  const value = (name) => Number(data.get(name));
+  sceneRequest("PUT", `/api/scene/objects/${object.id}`, {
+    center_xy: [value("x"), value("y")],
+    dimensions: [value("length"), value(object.kind === "cylinder" ? "length" : "width"), value("height")],
+  });
+});
+viewport.addEventListener("contextmenu", (event) => event.preventDefault());
+video.draggable = false;
+viewport.addEventListener("pointerdown", (event) => {
+  if (!imagePoint(event) || pointer) return;
+  event.preventDefault();
+  viewport.focus({ preventScroll: true });
+  viewport.setPointerCapture(event.pointerId);
+  pointer = { id: event.pointerId, button: event.button, x: event.clientX, y: event.clientY };
+});
+viewport.addEventListener("pointermove", (event) => {
+  if (pointer?.id !== event.pointerId || pointer.button === 0) return;
+  const height = video.clientHeight || 1;
+  const dx = (event.clientX - pointer.x) / height;
+  const dy = (event.clientY - pointer.y) / height;
+  pointer.x = event.clientX;
+  pointer.y = event.clientY;
+  queueCamera(pointer.button === 2 ? "orbit" : "pan", dx, dy);
+});
+viewport.addEventListener("pointerup", (event) => {
+  if (pointer?.id !== event.pointerId) return;
+  if (pointer.button === 0) {
+    const click = { time: performance.now(), x: event.clientX, y: event.clientY };
+    const focus = sceneTool === "select" && previousClick && click.time - previousClick.time < 400
+      && Math.hypot(click.x - previousClick.x, click.y - previousClick.y) < 6;
+    previousClick = focus ? null : click;
+    viewportClick(event, Boolean(focus));
+  }
+  pointer = null;
+});
+viewport.addEventListener("lostpointercapture", () => { pointer = null; });
+viewport.addEventListener("wheel", (event) => {
+  if (!imagePoint(event)) return;
+  event.preventDefault();
+  queueCamera("zoom", 0, Math.max(-.15, Math.min(.15, event.deltaY * .0007)));
+}, { passive: false });
+viewport.addEventListener("keydown", async (event) => {
+  if (event.key === "Home") {
+    event.preventDefault();
+    changeCamera("reset");
+  } else if (event.key.toLowerCase() === "f" && selectedObject) {
+    event.preventDefault();
+    try {
+      await api("/api/viewport", "POST", { action: "focus", object_id: selectedObject });
+      camera.view = "free";
+      renderCamera();
+    } catch (error) {
+      feedback("camera-feedback", error.message, "bad");
+    }
+  }
+});
+
+byId("demo-mode").addEventListener("click", (event) => {
+  const enabled = document.body.classList.toggle("demo-mode");
+  event.currentTarget.setAttribute("aria-pressed", String(enabled));
+  for (const panel of document.querySelectorAll("[data-review]")) panel.open = !enabled;
+});
 wallForm.addEventListener("submit", (event) => {
   event.preventDefault();
   const data = new FormData(wallForm);
@@ -708,5 +1005,10 @@ video.addEventListener("error", () => {
   }
 });
 
+setControls();
+api("/api/camera").then((view) => {
+  if (!cameraBusy) camera = view;
+  renderCamera();
+}).catch(() => {});
 connect();
 checkModel();

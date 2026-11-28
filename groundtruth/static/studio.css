@@ -182,6 +182,65 @@ summary { cursor: pointer; }
 .trace-end.failed { fill: var(--red); }
 .trace-legend .trace-tool::before { background: transparent; border: 1px dashed var(--blue); }
 .trace-legend .rejected-trace { --swatch: var(--red); }
+.masthead .studio-subtitle { font-size: 12px; }
+.demo-mode .studio-subtitle { display: none; }
+.demo-mode .masthead { margin-bottom: 15px; }
+.demo-mode .masthead h1 { font-size: clamp(23px, 2.15vw, 36px); }
+.demo-mode .studio { padding-top: 17px; }
+.control-row { display: flex; flex-wrap: wrap; gap: 6px; }
+.control-row .button { min-height: 30px; }
+.control-row [aria-pressed="true"], #demo-mode[aria-pressed="true"] {
+  color: var(--blue);
+  border-color: #577da6;
+  background: #192c41;
+}
+.workspace-footer { flex-direction: column; align-items: stretch; }
+.workspace-footer .feedback { margin-top: 0; }
+.judge-controls .panel-head { min-height: 39px; }
+.judge-controls .panel-body { padding-block: 9px; }
+#obstacle-hint:not(:empty), #selected-strategy + p { margin-top: 4px; }
+#selected-strategy { color: var(--green); }
+.disclosure > summary > span { float: right; }
+.demo-mode .candidate details, .demo-mode .candidate-foot > span { display: none; }
+.demo-mode .candidate .candidate-foot { justify-content: end; margin-top: 2px; }
+.demo-mode .candidate .candidate-foot .text-button { line-height: 1.2; }
+.demo-mode .candidate .reason { margin-top: 3px; }
+.demo-mode .candidate .reason:not(.failure) { display: none; }
+.studio { width: min(100% - 28px, 1900px); padding-top: 12px; }
+.masthead { margin-bottom: 10px; }
+.demo-mode .masthead { margin-bottom: 10px; }
+.demo-mode .masthead h1 { font-size: 21px; letter-spacing: -.025em; }
+.panel { border-radius: 2px; }
+.button, .status, textarea, input:not([type="checkbox"]), select { border-radius: 3px; }
+.panel-head { min-height: 36px; padding: 6px 10px; }
+.panel-body { padding: 9px 10px; }
+.studio-grid, .column { gap: 9px; }
+.brand-mark { border-radius: 3px; }
+.topbar { min-height: 48px; padding-block: 6px; }
+.status { padding: 1px 4px; background: transparent !important; border-color: transparent !important; }
+.candidate { border: 0; border-radius: 0; background: transparent; box-shadow: inset 2px 0 var(--line); padding: 6px 8px 6px 10px; }
+.candidate + .candidate { border-top: 1px solid var(--line); }
+.candidate.chosen { background: #14271f; box-shadow: inset 2px 0 var(--green); }
+.candidate.rejected { box-shadow: inset 2px 0 #975258; }
+.candidates { gap: 0; }
+.editor-toolbar select { width: auto; min-height: 28px; font-size: 12px; padding: 2px 7px; }
+.editor-toolbar .button { min-height: 28px; }
+#viewport:focus-visible { outline: 1px solid var(--blue); outline-offset: -2px; }
+#viewport { touch-action: none; user-select: none; }
+#video { -webkit-user-drag: none; }
+#object-properties { padding-top: 6px; border-top: 1px solid var(--line); }
+.property-grid { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); align-items: end; gap: 6px; }
+.property-grid input { display: block; }
+@media (max-width: 600px) {
+  .property-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
+@media (min-width: 1141px) {
+  .demo-mode .studio-grid { grid-template-columns: minmax(220px, .8fr) minmax(500px, 2.9fr) minmax(250px, .92fr); }
+  .demo-mode .mission-panel { position: sticky; top: 58px; z-index: 1; }
+  .demo-mode .command-column { display: block; }
+  .demo-mode .command-column > * + * { margin-top: 14px; }
+  .demo-mode .stream { aspect-ratio: 16 / 9; max-height: 57vh; overflow: hidden; }
+}
 @media (min-width: 1280px) {
   .stream { aspect-ratio: 2 / 1; }
   .workspace-insights { grid-template-columns: minmax(0, 1.05fr) minmax(0, 1fr); gap: 12px; }

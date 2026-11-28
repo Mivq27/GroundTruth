@@ -15,7 +15,7 @@ from .environment import EnvironmentEdit, prepare_edit
 from .execution import Outcome, StrategyRunner
 from .prediction import CONTINUATION_BUDGET_S, Continuation, Plan, predict
 from .simulation import Simulation, SimulationState
-from .world import WorkspaceConfig, WorldState
+from .world import SceneObject, WorkspaceConfig, WorldState
 
 log = logging.getLogger(__name__)
 MAX_REPLANS = 2
@@ -142,13 +142,15 @@ class SimulationRuntime:
         else:
             sim.reset()
 
-    def edit_environment(self, sim: Simulation, edit: EnvironmentEdit) -> None:
+    def edit_environment(
+        self, sim: Simulation, edit: EnvironmentEdit, obstacles: tuple[SceneObject, ...] | None = None,
+    ) -> None:
         runner = self._runner
         if self._pause_time is not None:
             raise ExecutionConflict("Wait for the current replan or use Emergency stop.")
         if runner is not None and runner.request.target == "fragile_object" and edit.red_center_xy is not None:
             raise ExecutionConflict("The red object is the active mission payload.")
-        replacement = prepare_edit(sim, edit)
+        replacement = prepare_edit(sim, edit, obstacles)
         if replacement is None:
             return
         sim.adopt_workspace(replacement)

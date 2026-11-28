@@ -3,7 +3,7 @@ import logging
 from collections import OrderedDict
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager, suppress
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Literal
 from uuid import uuid4
@@ -13,15 +13,16 @@ from fastapi.responses import FileResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, FiniteFloat
 
-from .contracts import ContractError, PhysicalContract, available_references, compile_contract
+from .contracts import ContractError, PhysicalContract, available_references
 from .environment import EnvironmentEdit
 from .language import LanguageError, LanguageProvider, OllamaProvider
 from .planning import DeliveryRequest
 from .prediction import Plan, predict
 from .rendering import TARGET_FPS, VideoRenderer
 from .runtime import Decision, ExecutionConflict, SimulationRuntime
+from .semantics import verify_interpretation
 from .simulation import Simulation
-from .world import DEFAULT_WORKSPACE, WorkspaceConfig
+from .world import DEFAULT_WORKSPACE, MAX_SCENE_OBJECTS, SceneObject, WorkspaceConfig
 
 STATIC = Path(__file__).with_name("static")
 PLAN_HISTORY_SIZE = 16
@@ -32,6 +33,30 @@ class Coordinates(BaseModel):
     x: FiniteFloat
     y: FiniteFloat
     z: FiniteFloat
+
+
+class CameraView(BaseModel):
+    view: Literal["isometric", "top", "front", "follow"] = "isometric"
+    zoom: int = Field(default=0, ge=-2, le=3)
+
+
+class ViewportGesture(BaseModel):
+    action: Literal["orbit", "pan", "zoom", "pick", "drop", "focus", "pick_focus"]
+    x: FiniteFloat = Field(default=0, ge=0, le=1)
+    y: FiniteFloat = Field(default=0, ge=0, le=1)
+    dx: FiniteFloat = Field(default=0, ge=-1, le=1)
+    dy: FiniteFloat = Field(default=0, ge=-1, le=1)
+    object_id: str | None = Field(default=None, max_length=40)
+
+
+class ObstaclePlacement(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    center_xy: tuple[FiniteFloat, FiniteFloat]
+    dimensions: tuple[FiniteFloat, FiniteFloat, FiniteFloat]
+
+
+class ObstacleCreate(ObstaclePlacement):
+    kind: Literal["box", "wall", "cylinder"]
 
 
 class MissionInstruction(BaseModel):
@@ -67,6 +92,8 @@ class VideoFeed:
         self.changed = asyncio.Event()
         self.clients = 0
         self.status = "idle"
+        self.camera = CameraView()
+        self.renderer: VideoRenderer | None = None
 
     async def capture(self, runtime: SimulationRuntime) -> None:
         renderer = None
@@ -78,8 +105,9 @@ class VideoFeed:
                     _, snapshot, config = runtime.scene()
                     if renderer is None:
                         renderer = VideoRenderer(config)
+                        self.renderer = renderer
                     renderer.set_config(config)
-                    self.frame = renderer.jpeg(snapshot)
+                    self.frame = renderer.jpeg(snapshot, self.camera.view, self.camera.zoom)
                     self.status = "streaming"
                     self.changed.set()
                     self.changed = asyncio.Event()
@@ -89,6 +117,7 @@ class VideoFeed:
             self.changed.set()
             log.exception("Frame rendering failed")
         finally:
+            self.renderer = None
             if renderer is not None:
                 renderer.close()
 
@@ -196,6 +225,9 @@ def create_app(
             "selected_index": plan.selected_index,
             "candidate_count": len(plan.candidates),
             "prediction_ms": plan.prediction_ms,
+            "search_ms": plan.search_ms,
+            "physics_validation_ms": sum(item.prediction_ms for item in plan.candidates),
+            "fast_candidate_count": plan.fast_candidate_count,
             "workspace_revision": saved.workspace_revision,
             "environment": asdict(plan.source.config),
             "timeline": [asdict(event) for event in saved.timeline],
@@ -229,6 +261,48 @@ def create_app(
         await run_on_owner(lambda sim: runtime.edit_environment(sim, edit))
         return Response(status_code=204)
 
+    @app.post("/api/scene/objects", status_code=201)
+    async def add_obstacle(body: ObstacleCreate):
+        runtime = app.state.runtime
+
+        def add(sim: Simulation):
+            existing = sim.config.obstacles
+            occupied = {item.slot for item in existing}
+            slot = next((index for index in range(MAX_SCENE_OBJECTS) if index not in occupied), None)
+            if slot is None:
+                raise ValueError(f"The scene supports up to {MAX_SCENE_OBJECTS} added objects.")
+            item = SceneObject(f"obstacle_{uuid4().hex[:12]}", f"{body.kind.title()} {slot + 1}",
+                               slot, body.kind, body.center_xy, body.dimensions)
+            runtime.edit_environment(sim, EnvironmentEdit(), (*existing, item))
+            return item
+
+        return await run_on_owner(add)
+
+    async def modify_obstacle(object_id: str, body: ObstaclePlacement | None):
+        runtime = app.state.runtime
+
+        def modify(sim: Simulation):
+            objects = sim.config.obstacles
+            item = next((obj for obj in objects if obj.id == object_id), None)
+            if item is None:
+                raise ValueError("The selected object is no longer in the scene.")
+            updated = None if body is None else replace(item, center_xy=body.center_xy, dimensions=body.dimensions)
+            replacement = tuple(updated if obj.id == object_id else obj for obj in objects
+                                if body is not None or obj.id != object_id)
+            runtime.edit_environment(sim, EnvironmentEdit(), replacement)
+            return updated
+
+        return await run_on_owner(modify)
+
+    @app.put("/api/scene/objects/{object_id}")
+    async def update_obstacle(object_id: str, body: ObstaclePlacement):
+        return await modify_obstacle(object_id, body)
+
+    @app.delete("/api/scene/objects/{object_id}", status_code=204)
+    async def remove_obstacle(object_id: str):
+        await modify_obstacle(object_id, None)
+        return Response(status_code=204)
+
     async def make_plan(
         request: DeliveryRequest, mission_id: str | None = None, mission_revision: int | None = None,
     ):
@@ -242,6 +316,9 @@ def create_app(
         planning = True
         try:
             revision, source = await run_on_owner(app.state.runtime.planning_source)
+            available = {"blue_box", "fragile_object", "wall", *(item.id for item in source.config.obstacles)}
+            if set(request.constraints.avoid_contact) - available:
+                raise HTTPException(422, "A named obstacle is no longer in the scene. Review the contact restriction.")
             plan = await asyncio.to_thread(predict, source, request)
         finally:
             planning = False
@@ -278,21 +355,21 @@ def create_app(
         interpreting, editing_id = True, body.mission_id
         runtime = app.state.runtime
         try:
-            world, _ = runtime.latest()
-            inventory = available_references(world)
+            world, _, config = runtime.scene()
+            inventory = available_references(world, config.obstacles)
             inference = await asyncio.to_thread(
                 provider.interpret, body.instruction, inventory, previous.contract if previous else None,
             )
             interpreted = Decision(None, "interpreted", f"Instruction interpreted by {inference.model}.")
-            world, _ = runtime.latest()
+            world, _, config = runtime.scene()
             try:
-                contract = compile_contract(
-                    body.instruction, inference.interpretation, available_references(world),
+                contract = verify_interpretation(
+                    body.instruction, inference.interpretation, available_references(world, config.obstacles),
                     previous.contract if previous else None,
                 )
             except ContractError as error:
                 raise HTTPException(422, {
-                    "code": "invalid_contract", "message": str(error),
+                    "code": getattr(error, "code", "invalid_contract"), "message": str(error),
                     "model": inference.model, "inference_ms": inference.inference_ms,
                 }) from error
             async with mission_lock:
@@ -340,6 +417,9 @@ def create_app(
             "valid_count": sum(candidate.outcome.delivered for candidate in plan.candidates),
             "prediction_ms": plan.prediction_ms,
             "rollout_ms": [candidate.prediction_ms for candidate in plan.candidates],
+            "search_ms": plan.search_ms,
+            "physics_validation_ms": sum(candidate.prediction_ms for candidate in plan.candidates),
+            "fast_candidate_count": plan.fast_candidate_count,
         }
 
     @app.post("/api/plans/{plan_id}/execute", status_code=202)
@@ -368,9 +448,54 @@ def create_app(
         return {
             "plan_id": plan_id, "attempt": attempt, "selected_index": plan.selected_index,
             "prediction_ms": plan.prediction_ms, "explanation": plan.explanation,
+            "search_ms": plan.search_ms,
+            "physics_validation_ms": sum(candidate.prediction_ms for candidate in plan.candidates),
+            "fast_candidate_count": plan.fast_candidate_count,
             "environment": asdict(plan.source.config),
             "candidates": [asdict(candidate) for candidate in plan.candidates],
         }
+
+    @app.get("/api/camera")
+    async def camera_view():
+        return app.state.video.camera
+
+    @app.put("/api/camera")
+    async def set_camera(view: CameraView):
+        video = app.state.video
+        video.camera = view
+        if video.renderer is not None:
+            video.renderer.set_view(view.view, view.zoom)
+        return view
+
+    @app.post("/api/viewport")
+    async def viewport_gesture(gesture: ViewportGesture):
+        video = app.state.video
+        renderer = video.renderer
+        if renderer is None or not renderer.ready:
+            raise HTTPException(409, "Wait for the first live frame.")
+        if gesture.action in ("orbit", "pan", "zoom", "focus") and video.camera.view == "follow":
+            video.camera = CameraView()
+            renderer.preset = "isometric", 0
+        if gesture.action in ("orbit", "pan", "zoom"):
+            renderer.motion(gesture.action, gesture.dx, gesture.dy)
+            return {"view": "free"}
+        if gesture.action == "focus":
+            renderer.selected = gesture.object_id
+            renderer.focus()
+            return {"view": "free"}
+        hit = renderer.pick(gesture.x, gesture.y)
+        if gesture.action == "drop":
+            if hit is None or hit[0] != "table":
+                raise HTTPException(422, "Drop the object on a clear area of the tabletop.")
+            return {"position": hit[1]}
+        name = hit[0] if hit and hit[0] not in ("table", "floor", "") else None
+        renderer.selected = name
+        if name is not None and gesture.action == "pick_focus":
+            if video.camera.view == "follow":
+                video.camera = CameraView()
+                renderer.preset = "isometric", 0
+            renderer.focus()
+        return {"id": name}
 
     @app.get("/video.mjpg", include_in_schema=False)
     async def video_stream():
