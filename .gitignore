@@ -1,9 +1,43 @@
+# Local Python environments and generated files
 /.venv/
-/assets/mujoco_menagerie/
+/venv/
 __pycache__/
 *.py[cod]
 .pytest_cache/
 .ruff_cache/
 .coverage
+htmlcov/
+build/
+dist/
+*.egg-info/
+
+# Secrets and machine-specific settings
 .env
+.env.*
+!.env.example
 *.log
+/.idea/
+/.vscode/
+.DS_Store
+Thumbs.db
+
+# Local dependencies, model downloads, caches and recordings
+/assets/mujoco_menagerie/
+/models/
+/.cache/
+/node_modules/
+/recordings/
+/tmp/
+*.wav
+*.webm
+*.mp4
+*.onnx
+*.safetensors
+*.gguf
+
+# Keep only curated, committed demo screenshots in artifacts
+/artifacts/*
+!/artifacts/groundtruth-identity-predicted-1920.png
+!/artifacts/groundtruth-identity-stacked-1920.png
+!/artifacts/groundtruth-adaptive.png
+!/artifacts/groundtruth-blocked.png
